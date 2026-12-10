@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""EDL Feed Console, local edition.
+
+  python3 server.py [--port 8766] [--data DIR] [--user NAME]
+
+Serves the console on this machine and keeps the feeds, the ledger and the audit log
+as plain files in a data directory. Needs Python 3.9 or later and nothing else.
+"""
+import argparse
+import logging
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from edl import api, core  # noqa: E402
+
+log = logging.getLogger("edl")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "EDLConsole"
+
+    def _serve(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > core.MAX_BODY:
+            status, headers, body = api.respond(413, {"ok": False, "code": "rejected", "message": "Request body is too large."})
+            self.close_connection = True
+        else:
+            status, headers, body = api.handle(self.command, self.path.split("?", 1)[0], dict(self.headers),
+                                               self.rfile.read(length) if length else b"")
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _serve
+
+    def log_message(self, fmt, *args):
+        log.debug("%s %s", self.address_string(), fmt % args)
+
+
+def create_feed_files(policy):
+    """Feeds without targets must exist before a request can add to them; create the
+    missing ones empty. Existing files are never touched."""
+    store = core.get_store()
+    for feed in policy.data["feeds"]:
+        if feed.get("targets"):
+            continue
+        folder, name = core.feed_location(feed["id"])
+        if store.read(folder, name)[0] is None:
+            store.write(folder, name, "", None)
+            log.info("Created empty feed file %s/%s.", folder, name)
+
+
+def prune_forever(stop, seconds):
+    while True:
+        try:
+            api.run_prune()
+        except Exception:
+            log.exception("Removing expired entries failed; will try again.")
+        if stop.wait(seconds):
+            return
+
+
+def main():
+    ap = argparse.ArgumentParser(description="EDL Feed Console, local edition.")
+    ap.add_argument("--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1, this machine only)")
+    ap.add_argument("--port", type=int, default=8766, help="port to listen on (default: 8766)")
+    ap.add_argument("--data", default=os.environ.get("EDL_DATA_DIR") or str(ROOT / "data"),
+                    help="directory for feeds, ledger and audit log (default: ./data)")
+    ap.add_argument("--user", default=os.environ.get("EDL_USER"),
+                    help="name requests are recorded under (default: the account running the server)")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                    help="extra host name the console may be opened as, e.g. edl.example.internal (repeatable)")
+    ap.add_argument("--prune-seconds", type=int, default=60,
+                    help="how often expired entries are removed (default: 60)")
+    ap.add_argument("--verbose", action="store_true", help="log every HTTP request")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    data = Path(args.data).expanduser().resolve()
+    os.environ["EDL_DATA_DIR"] = str(data)
+    if args.user:
+        os.environ["EDL_USER"] = args.user
+
+    names = {"localhost", "127.0.0.1", "[::1]"} | {h.lower() for h in args.allow_host}
+    if args.host not in ("0.0.0.0", "::", ""):
+        names.add(f"[{args.host}]" if ":" in args.host else args.host.lower())
+    os.environ["EDL_ALLOWED_HOSTS"] = ",".join(sorted({f"{n}:{args.port}" for n in names}
+                                                      | ({n for n in names} if args.port == 80 else set())))
+
+    create_feed_files(core.Policy.load())
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    stop = threading.Event()
+    threading.Thread(target=prune_forever, args=(stop, max(5, args.prune_seconds)), daemon=True).start()
+
+    print(f"EDL Feed Console: http://localhost:{args.port}")
+    print(f"Data directory:   {data}")
+    print(f"Recording as:     {api.operator().user}")
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: listening beyond this machine. The console has no sign-in: anyone who can reach "
+              f"{args.host}:{args.port} can change the feeds.")
+    print("Press Ctrl+C to stop.")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
