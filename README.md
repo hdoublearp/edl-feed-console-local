@@ -1,6 +1,6 @@
 # EDL Feed Console (local)
 
-A web console for adding IP indicators to Palo Alto external dynamic list (EDL) feeds, run as a single Python program on your own machine. The feeds, the ledger and the audit log are plain files in a local folder, and the same program serves the feed files to the firewall. There is no cloud service, no account and nothing to install beyond Python.
+A web console for adding IP indicators to Palo Alto external dynamic list (EDL) feeds, run as a single Python program on your own machine. The feeds, the ledger and the audit log are plain files in a local folder, and the same program serves the feed files to the firewall. There is no cloud service and nothing to install beyond Python. Sign-in is optional: on first open you choose between no sign-in and a local administrator with a password and one-time codes, and SAML single sign-on can be added from the console afterwards.
 
 It is the same console as the [GitHub Pages](https://github.com/hdoublearp/edl-feed-console-pages) and [Azure](https://github.com/hdoublearp/edl-feed-console-azure) editions, with the same validation rules and feed format. The console itself is reachable only from the machine it runs on; the feed files are served read-only on a second port for the firewall.
 
@@ -12,9 +12,67 @@ You need Python 3.9 or later. There are no packages to install.
 python3 server.py
 ```
 
-Then open http://localhost:8766. The EDLs are served at `http://<this machine's address>:8767/`, for example `http://192.0.2.10:8767/temporary.txt`. Stop the server with Ctrl+C. Everything it stores is in the `data` folder next to `server.py`.
+Then open http://localhost:8766. The first time, the console asks how people should get in; see [Sign-in](#sign-in). The EDLs are served at `http://<this machine's address>:8767/`, for example `http://192.0.2.10:8767/temporary.txt`. Stop the server with Ctrl+C. Everything it stores is in the `data` folder next to `server.py`.
 
 The feed port listens on every network interface, so your operating system's firewall may ask whether to allow incoming connections the first time.
+
+## Sign-in
+
+### First open
+
+The first time the console is opened it asks you to choose. This choice can only be made from a browser on the machine the console runs on.
+
+- **Create administrator.** Pick a user name and a password of 12 characters or more, then scan the QR code with an authenticator app (Microsoft Authenticator, Google Authenticator, 1Password and others) and enter the 6-digit code it shows. The key is also shown as text for apps that cannot scan. Nothing is saved until the code has been checked. You are then taken to the sign-in page.
+- **Skip for now.** The console runs without sign-in, as described under [Security notes](#security-notes). To add an administrator later, use **Add sign-in** next to your name in the header, again from the machine the console runs on.
+
+### Every later open
+
+The sign-in page asks for the administrator's user name, password and a current 6-digit code. If single sign-on has been set up, it also offers **Sign in with single sign-on**; if not, a tick box takes the administrator straight to the single sign-on settings after signing in.
+
+- A code can be used once. After five failed attempts sign-in is locked for 60 seconds.
+- A session lasts 8 hours, or until **Sign out**, or until the server stops.
+- Requests are recorded in the ledger and audit log under the name of whoever is signed in.
+
+### SAML single sign-on
+
+SAML needs one extra package on the machine the console runs on, because checking a signed SAML answer safely is not something the standard library can do:
+
+```bash
+python3 -m pip install -r requirements-saml.txt
+```
+
+Then sign in as the administrator and open **Single sign-on** in the header:
+
+1. Check **Address people open the console at**, for example `https://edl.example.org:8766`. The dialog shows the **Entity ID** and **Reply URL (ACS)** that follow from it.
+2. At your identity provider (Microsoft Entra ID, Okta, Google Workspace and others), register the console as a SAML application using that Entity ID and Reply URL, and assign the people who should have access.
+3. Back in the dialog, paste the identity provider's metadata XML, or fill in its entity ID, sign-on URL and signing certificate by hand.
+4. Tick **Offer single sign-on on the sign-in page** and save.
+
+Things to know:
+
+- Everyone the identity provider signs in can view and change the feeds. Who that is, is decided at the identity provider by who is assigned to the application. Only the local administrator can change the sign-in settings.
+- People are recorded under the NameID the identity provider sends, or under an attribute you name in the dialog (for example an email attribute).
+- The local administrator keeps working when the identity provider is unavailable.
+- Sign-in has to start from the console's sign-in page. Starting from the identity provider's app launcher, encrypted assertions and single logout are not supported.
+- For people on other machines to sign in, the console has to listen beyond this machine and should use HTTPS:
+
+```bash
+python3 server.py --host 0.0.0.0 --cert console-cert.pem --key console-key.pem
+```
+
+### Losing access
+
+If the password or the authenticator app is lost, stop the server and run:
+
+```bash
+python3 server.py --reset-auth
+```
+
+This removes the administrator and the single sign-on settings, and nothing else. The next start offers the first-open choice again.
+
+### What is stored
+
+Sign-in settings are in `data/auth/auth.json`, readable only by the account that runs the server. The password is stored only as a salted hash (PBKDF2-HMAC-SHA256, 600,000 rounds, a random 16-byte salt). The authenticator key has to be stored as it is, because the server needs it to check codes, so protect that file like a password. Sessions are kept in memory only.
 
 ## Feeds
 
@@ -47,6 +105,7 @@ All of it is under the data folder (`./data` unless you pass `--data`):
 | `feeds/*.txt` | The feed files. |
 | `ledger/edl-ledger.json` | Every entry with who added it, when, the reason, its expiry and, for Isolation, its directions. |
 | `ledger/audit/<year>/<month>/<request id>.json` | One record per request, including refused and failed ones. |
+| `auth/auth.json` | Sign-in settings, if you set sign-in up. See [What is stored](#what-is-stored). |
 
 Files are replaced atomically, so a reader never sees a half-written feed. To back the console up, copy the data folder. To start over, stop the server and delete it.
 
@@ -66,12 +125,14 @@ python3 server.py --port 9000 --feeds-port 9001 --data ~/edl-data --user alice
 |---|---|---|
 | `--port` | `8766` | Port to listen on. |
 | `--data` | `./data` | Folder for the feeds, ledger and audit log. Also read from `EDL_DATA_DIR`. |
-| `--user` | The account running the server | The name requests are recorded under in the ledger and audit log. Also read from `EDL_USER`. |
+| `--user` | The account running the server | The name requests are recorded under when sign-in is off. Also read from `EDL_USER`. |
 | `--prune-seconds` | `60` | How often expired entries are removed. |
 | `--feeds-port` | `8767` | Port the EDLs are served on. `0` turns the feed listener off. |
 | `--feeds-host` | `0.0.0.0` | Address the feed listener uses. The default is every network interface. |
 | `--feeds-cert`, `--feeds-key` | none | Certificate and private key (PEM) to serve the EDLs over HTTPS. |
 | `--host` | `127.0.0.1` | Address the console listens on. See the security notes before changing it. |
+| `--cert`, `--key` | none | Certificate and private key (PEM) to serve the console over HTTPS. |
+| `--reset-auth` | | Remove the administrator and single sign-on settings, then exit. |
 | `--allow-host` | none | An extra host name the console may be opened as (repeatable). |
 | `--verbose` | off | Log every HTTP request. |
 
@@ -110,8 +171,10 @@ To limit the feed listener to one interface, pass that interface's address with 
 ## Security notes
 
 - **The feeds are readable by anyone who can reach the feed port.** There is no password on them. They hold only addresses, with no names or reasons. Limit who can reach the port with `--feeds-host` or your network's own controls if the lists themselves are sensitive.
-- **No sign-in on the console.** The console is built to be used from the machine it runs on. Anyone who can reach its port can change the feeds, and every request is recorded under the one `--user` name. By default it listens on `127.0.0.1` only, which other machines cannot reach. If you need named users, sign-in and per-person records, use the Azure or GitHub Pages edition.
-- **Other web sites.** The server answers only requests addressed to `localhost`, `127.0.0.1`, the `--host` address or an `--allow-host` name, and accepts changes only from the console page itself. A page on another site open in the same browser cannot read the feeds or submit to them.
+- **Without sign-in.** If you skipped sign-in, anyone who can reach the console's port can change the feeds, and every request is recorded under the one `--user` name. By default the console listens on `127.0.0.1` only, which other machines cannot reach. Do not pass `--host` without sign-in.
+- **With sign-in over the network.** Use `--cert` and `--key`. Without HTTPS, passwords and sessions cross the network unencrypted; the server warns about this at start.
+- **First-open setup** is only accepted from a browser on the machine itself. If you put a proxy in front of the console on the same machine, every visitor looks local to it: complete the setup before exposing the proxy.
+- **Other web sites.** The server answers only requests addressed to `localhost`, `127.0.0.1`, the `--host` address, an `--allow-host` name or the address saved in the single sign-on settings, and accepts changes only from the console page itself. A page on another site open in the same browser cannot read the feeds or submit to them.
 - **Who can change the rules.** Anyone who can edit `policy.json` or the files in the data folder can bypass the console entirely. Protect them with ordinary file permissions.
 - **The ledger and audit log** hold names and reasons. The feed listener never serves them.
 
@@ -128,9 +191,12 @@ Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `ex
 | `server.py` | The program: console server, feed listener and expiry timer. |
 | `edl/core.py` | Validation, feed files, ledger, expiry. |
 | `edl/api.py` | Routes, request checks, audit log. |
+| `edl/auth.py` | Administrator, password hashing, one-time codes, QR code, sessions. |
+| `edl/saml.py` | SAML single sign-on (needs `signxml`). |
+| `requirements-saml.txt` | The optional package for SAML. |
 | `policy.json` | Feeds and the never-block list. |
 | `web/` | The page. |
-| `tests/` | Validator vectors and an end-to-end test of the API against a temporary folder. |
+| `tests/` | Validator vectors, an end-to-end test of the API against a temporary folder, and sign-in tests including SAML against a test identity provider. |
 
 ## Tests
 
@@ -139,10 +205,14 @@ python3 tests/test_edl.py
 ```
 
 ```bash
+python3 tests/test_auth.py
+```
+
+```bash
 node tests/test_validate.js
 ```
 
-The first prints one expected error traceback, from the check that a missing feed file is not created, and ends with `py: all passed`.
+The first prints one expected error traceback, from the check that a missing feed file is not created, and ends with `py: all passed`. The second logs the refused sign-ins it provokes and ends with `auth: all passed`; its SAML checks run only when `signxml` is installed.
 
 ## License
 

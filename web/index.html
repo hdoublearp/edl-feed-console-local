@@ -30,7 +30,8 @@
       Purge stale
     </button>
     <button class="btn btn--text" id="logBtn" type="button" disabled>Request log</button>
-    <span class="who" id="who" hidden><span id="whoName"></span></span>
+    <button class="btn btn--text" id="ssoBtn" type="button" hidden>Single sign-on</button>
+    <span class="who" id="who" hidden><span id="whoName"></span><span id="signOutWrap" hidden> · <a id="signOut" href="/login">Sign out</a></span><span id="setupWrap" hidden> · <a href="/login?setup">Add sign-in</a></span></span>
     <button class="iconbtn" id="themeBtn" type="button" aria-label="Switch theme">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path id="themeIcon" d=""/></svg>
     </button>
@@ -151,7 +152,7 @@
     <li>The permanent feed is not touched.</li>
     <li>Entries added to a feed by hand, outside this console, stay.</li>
   </ul>
-  <p class="helper">Expired entries are also removed automatically every hour; use this when you don't want to wait.</p>
+  <p class="helper">Expired entries are also removed automatically about once a minute while the server runs; use this when you don't want to wait.</p>
   <div class="actions">
     <button class="btn btn--text" id="purgeCancel" type="button">Cancel</button>
     <button class="btn btn--filled" id="purgeSubmit" type="button">Purge now</button>
@@ -174,6 +175,53 @@
   <div class="actions">
     <button class="btn btn--text" id="logRefresh" type="button">Refresh</button>
     <button class="btn btn--filled" id="logClose" type="button">Close</button>
+  </div>
+</dialog>
+
+<dialog class="dialog dialog--sso" id="ssoDialog" aria-labelledby="ssoTitle">
+  <h2 class="dialog__title" id="ssoTitle">SAML single sign-on</h2>
+  <p class="helper" id="ssoIntro">Let people sign in through your identity provider (Microsoft Entra ID, Okta, Google Workspace and others). Everyone the identity provider signs in can use the feeds; only the local administrator can change these settings.</p>
+  <p class="auth__error" id="ssoMissing" hidden>SAML needs one extra Python package on the machine the console runs on. Stop the console, run <code>python3 -m pip install signxml</code>, start it again, then come back here.</p>
+  <div id="ssoForm">
+    <h3 class="sso__h">1. This console</h3>
+    <label class="field field--text">
+      <input id="ssoBase" type="url" placeholder=" " maxlength="300" autocomplete="off" spellcheck="false">
+      <span class="field__label">Address people open the console at</span>
+    </label>
+    <p class="helper">Give these to the identity provider when you register the console there as a SAML application. They follow the address above.</p>
+    <dl class="summary sso__sp">
+      <dt>Entity ID (audience)</dt><dd id="ssoEntity"></dd>
+      <dt>Reply URL (ACS)</dt><dd id="ssoAcs"></dd>
+      <dt>Metadata</dt><dd><a id="ssoMeta" href="/saml/metadata" target="_blank" rel="noopener" hidden>Open</a><span id="ssoMetaNone">Available after saving</span></dd>
+    </dl>
+    <h3 class="sso__h">2. The identity provider</h3>
+    <label class="field field--text field--area">
+      <textarea id="ssoMetadata" placeholder=" " spellcheck="false" maxlength="400000"></textarea>
+      <span class="field__label">Paste the identity provider's metadata XML (fills in the three fields below)</span>
+    </label>
+    <label class="field field--text">
+      <input id="ssoIdpEntity" type="text" placeholder=" " maxlength="1000" autocomplete="off" spellcheck="false">
+      <span class="field__label">Identity provider entity ID (issuer)</span>
+    </label>
+    <label class="field field--text">
+      <input id="ssoIdpUrl" type="url" placeholder=" " maxlength="2000" autocomplete="off" spellcheck="false">
+      <span class="field__label">Sign-on URL</span>
+    </label>
+    <label class="field field--text field--area">
+      <textarea id="ssoCert" placeholder=" " spellcheck="false" maxlength="20000"></textarea>
+      <span class="field__label">Signing certificate (PEM or base64); leave empty to keep the saved one</span>
+    </label>
+    <ul class="plain" id="ssoCerts"></ul>
+    <label class="field field--text">
+      <input id="ssoAttr" type="text" placeholder=" " maxlength="300" autocomplete="off" spellcheck="false">
+      <span class="field__label">Attribute to record people under (optional; default is the NameID)</span>
+    </label>
+    <label class="check"><input type="checkbox" id="ssoEnabled"><span class="check__box"></span><span><strong>Offer single sign-on on the sign-in page</strong></span></label>
+    <p class="auth__error" id="ssoError" role="alert" hidden></p>
+  </div>
+  <div class="actions">
+    <button class="btn btn--text" id="ssoClose" type="button">Close</button>
+    <button class="btn btn--filled" id="ssoSave" type="button">Save</button>
   </div>
 </dialog>
 

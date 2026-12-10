@@ -57,6 +57,8 @@ def run(cmd, tmp, login, request, body=None):
 with tempfile.TemporaryDirectory() as d:
     tmp = Path(d)
     os.environ.update(EDL_DATA_DIR=str(tmp / "data"), EDL_ALLOWED_HOSTS=HOST, EDL_FILE_TEMP="temp.txt", EDL_FILE_PERM="perm.txt")
+    from edl import auth
+    auth.setup_skip()   # these tests run the console without sign-in; tests/test_auth.py covers sign-in
     store = tmp / "data" / "feeds"
     ledger_dir = tmp / "data" / "ledger"
     store.mkdir(parents=True)
@@ -76,7 +78,8 @@ with tempfile.TemporaryDirectory() as d:
     status, out = call("GET", "/api/me")
     me = json.loads(out)
     check("me reports the operator and what the console offers", status == 200 and me["user"] == "alice"
-          and me["can"] == {"view": True, "purge": True, "temp": True, "perm": True, "isolation": True})
+          and me["can"] == {"view": True, "purge": True, "temp": True, "perm": True, "isolation": True}
+          and me["auth"]["mode"] == "none")
     check("page is served", call("GET", "/")[0] == 200 and b"EDL" in call("GET", "/")[1])
     check("policy is served", json.loads(call("GET", "/policy.json")[1])["feeds"][0]["id"] == "temp")
     check("unknown path is 404", call("GET", "/server.py")[0] == 404 and call("GET", "/../server.py")[0] == 404)

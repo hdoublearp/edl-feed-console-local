@@ -331,7 +331,7 @@
   /* ---------- API ---------- */
   // Calls go to the local console server only. There is no sign-in: the server records
   // every request under the operator name it was started with.
-  let me = { user: '', name: '', can: {} };
+  let me = { user: '', name: '', role: '', can: {}, auth: {} };
 
   async function api(path, payload) {
     const opts = { credentials: 'same-origin', redirect: 'manual', cache: 'no-store', headers: {} };
@@ -344,6 +344,8 @@
     try { res = await fetch(path, opts); } catch (e) { return { ok: false, status: 0, data: { message: 'Could not reach the console server. Is it still running?' } }; }
     let data = {};
     try { data = await res.json(); } catch (e) { data = { message: 'Unexpected answer from the console server (HTTP ' + res.status + ').' }; }
+    // The session ended (or sign-in was switched on): back to the sign-in page.
+    if (res.status === 401 && (data.code === 'unauthenticated' || data.code === 'setup_required')) { location.replace('/login'); }
     return { ok: res.ok, status: res.status, data };
   }
 
@@ -354,6 +356,13 @@
     $('whoName').textContent = me.name || me.user;
     $('whoName').title = 'Requests are recorded under this name';
     $('who').hidden = false;
+    const mode = (me.auth || {}).mode;
+    $('signOutWrap').hidden = mode !== 'local';
+    $('setupWrap').hidden = !(mode === 'none' && me.auth.local_client);
+    $('ssoBtn').hidden = !(mode === 'local' && me.role === 'admin');
+    let openSso = false;
+    try { openSso = sessionStorage.getItem('edl.openSso') === '1'; sessionStorage.removeItem('edl.openSso'); } catch (e) { /* storage blocked */ }
+    if (openSso && !$('ssoBtn').hidden) openSsoSettings();
     $('viewerBtn').disabled = !me.can.view;
     $('logBtn').disabled = !me.can.view;
     $('purgeBtn').disabled = !me.can.purge;
@@ -371,6 +380,66 @@
 
   const feedLabel = (id) => (policy.feeds.find((f) => f.id === id) || { label: id }).label;
   const fmtWhen = (iso) => (iso ? iso.slice(0, 16).replace('T', ' ') + ' UTC' : '');
+
+  /* ---------- Sign-out and single sign-on settings (local administrator) ---------- */
+  async function signOut(e) {
+    e.preventDefault();
+    await api('/api/auth/logout', {});
+    location.replace('/login');
+  }
+
+  function fillSso(d) {
+    $('ssoMissing').hidden = d.available;
+    $('ssoForm').hidden = !d.available;
+    $('ssoSave').hidden = !d.available;
+    $('ssoBase').value = d.sp_base_url || d.suggested_base_url || location.origin;
+    $('ssoIdpEntity').value = d.idp_entity_id || '';
+    $('ssoIdpUrl').value = d.idp_sso_url || '';
+    $('ssoAttr').value = d.user_attribute || '';
+    $('ssoEnabled').checked = !!d.enabled;
+    $('ssoMetadata').value = '';
+    $('ssoCert').value = '';
+    $('ssoMeta').hidden = !d.sp;
+    $('ssoMetaNone').hidden = !!d.sp;
+    showSpAddresses();
+    const list = $('ssoCerts');
+    list.textContent = '';
+    (d.certs || []).forEach((c) => {
+      list.appendChild(el('li', null, 'Saved certificate: ' + c.subject + ', expires ' + c.expires + ', SHA-256 ' + c.sha256.slice(0, 16) + '…'));
+    });
+  }
+
+  // What to register at the identity provider; both follow the console address.
+  function showSpAddresses() {
+    const base = $('ssoBase').value.trim().replace(/\/+$/, '');
+    $('ssoEntity').textContent = base ? base + '/saml/metadata' : '';
+    $('ssoAcs').textContent = base ? base + '/saml/acs' : '';
+  }
+
+  async function openSsoSettings() {
+    $('ssoError').hidden = true;
+    const res = await api('/api/auth/saml');
+    if (!res.ok) { snack(res.data.message || 'Could not read the single sign-on settings.'); return; }
+    fillSso(res.data);
+    if (!$('ssoDialog').open) $('ssoDialog').showModal();
+  }
+
+  async function saveSso() {
+    $('ssoError').hidden = true;
+    const payload = {
+      enabled: $('ssoEnabled').checked, sp_base_url: $('ssoBase').value, idp_metadata: $('ssoMetadata').value,
+      idp_entity_id: $('ssoIdpEntity').value, idp_sso_url: $('ssoIdpUrl').value, user_attribute: $('ssoAttr').value,
+    };
+    // An empty certificate box means "keep what is saved": the server is asked for the current ones first.
+    if ($('ssoCert').value.trim()) payload.idp_certs = [$('ssoCert').value];
+    else if (!$('ssoMetadata').value.trim()) payload.keep_certs = true;
+    $('ssoSave').disabled = true;
+    const res = await api('/api/auth/saml', payload);
+    $('ssoSave').disabled = false;
+    if (!res.ok) { $('ssoError').textContent = res.data.message || 'Could not save.'; $('ssoError').hidden = false; return; }
+    fillSso(res.data);
+    snack(res.data.enabled ? 'Saved. Single sign-on is offered on the sign-in page.' : 'Saved. Single sign-on is switched off.');
+  }
 
   // The server's summary of an applied request, as plain text.
   function describe(id, s) {
@@ -691,6 +760,12 @@
     $('logRefresh').addEventListener('click', loadLog);
     $('logClose').addEventListener('click', () => $('logDialog').close());
     $('progressClose').addEventListener('click', () => $('progressDialog').close());
+
+    $('signOut').addEventListener('click', signOut);
+    $('ssoBtn').addEventListener('click', openSsoSettings);
+    $('ssoClose').addEventListener('click', () => $('ssoDialog').close());
+    $('ssoSave').addEventListener('click', saveSso);
+    $('ssoBase').addEventListener('input', showSpAddresses);
 
     $('viewerBtn').addEventListener('click', openViewer);
     $('viewerClose').addEventListener('click', () => $('viewerDialog').close());

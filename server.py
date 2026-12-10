@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from edl import api, core  # noqa: E402
+from edl import api, auth, core, saml  # noqa: E402
 
 log = logging.getLogger("edl")
 
@@ -33,12 +33,13 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if length < 0 or length > core.MAX_BODY:
+        path = self.path.split("?", 1)[0]
+        if length < 0 or length > (saml.MAX_RESPONSE + 4096 if path == "/saml/acs" else core.MAX_BODY):
             status, headers, body = api.respond(413, {"ok": False, "code": "rejected", "message": "Request body is too large."})
             self.close_connection = True
         else:
-            status, headers, body = api.handle(self.command, self.path.split("?", 1)[0], dict(self.headers),
-                                               self.rfile.read(length) if length else b"")
+            status, headers, body = api.handle(self.command, path, dict(self.headers),
+                                               self.rfile.read(length) if length else b"", self.client_address[0])
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -122,6 +123,11 @@ def main():
                     help="directory for feeds, ledger and audit log (default: ./data)")
     ap.add_argument("--user", default=os.environ.get("EDL_USER"),
                     help="name requests are recorded under (default: the account running the server)")
+    ap.add_argument("--cert", metavar="FILE", help="TLS certificate (PEM) to serve the console over HTTPS")
+    ap.add_argument("--key", metavar="FILE", help="private key for --cert, if not in the same file")
+    ap.add_argument("--reset-auth", action="store_true",
+                    help="forget the administrator and the single sign-on settings, then exit; "
+                         "the next start offers first-run setup again")
     ap.add_argument("--feeds-port", type=int, default=8767,
                     help="port the feed files (EDLs) are served on, read-only (default: 8767; 0 turns it off)")
     ap.add_argument("--feeds-host", default="0.0.0.0",
@@ -141,6 +147,10 @@ def main():
     os.environ["EDL_DATA_DIR"] = str(data)
     if args.user:
         os.environ["EDL_USER"] = args.user
+    if args.reset_auth:
+        print("Sign-in settings removed. The next start offers first-run setup again." if auth.reset()
+              else "There were no sign-in settings to remove.")
+        return
 
     names = {"localhost", "127.0.0.1", "[::1]"} | {h.lower() for h in args.allow_host}
     if args.host not in ("0.0.0.0", "::", ""):
@@ -151,6 +161,13 @@ def main():
     policy = core.Policy.load()
     create_feed_files(policy)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    if args.cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(args.cert, args.key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        os.environ["EDL_TLS"] = "1"
+    else:
+        os.environ.pop("EDL_TLS", None)
     feeds = None
     if args.feeds_port:
         feeds = ThreadingHTTPServer((args.feeds_host, args.feeds_port), FeedHandler)
@@ -162,7 +179,10 @@ def main():
     stop = threading.Event()
     threading.Thread(target=prune_forever, args=(stop, max(5, args.prune_seconds)), daemon=True).start()
 
-    print(f"EDL Feed Console: http://localhost:{args.port}")
+    mode = auth.load().get("mode")
+    print(f"EDL Feed Console: {'https' if args.cert else 'http'}://localhost:{args.port}")
+    print("Sign-in:          " + {None: "not set up yet; open the console on this machine to choose",
+                                  "none": "off (no sign-in)", "local": "on"}.get(mode, str(mode)))
     if feeds:
         scheme = "https" if args.feeds_cert else "http"
         where = "this machine only" if args.feeds_host in ("127.0.0.1", "localhost", "::1") else "read-only, reachable from the network"
@@ -170,10 +190,15 @@ def main():
         for name in sorted(api.feed_files(policy)):
             print(f"                    /{name}")
     print(f"Data directory:   {data}")
-    print(f"Recording as:     {api.operator().user}")
+    if mode != "local":
+        print(f"Recording as:     {api.operator().user}")
     if args.host not in ("127.0.0.1", "localhost", "::1"):
-        print("WARNING: listening beyond this machine. The console has no sign-in: anyone who can reach "
-              f"{args.host}:{args.port} can change the feeds.")
+        if mode != "local":
+            print("WARNING: listening beyond this machine without sign-in: anyone who can reach "
+                  f"{args.host}:{args.port} can change the feeds.")
+        elif not args.cert:
+            print("WARNING: listening beyond this machine without HTTPS: passwords and sessions cross the "
+                  "network unencrypted. Pass --cert and --key.")
     print("Press Ctrl+C to stop.", flush=True)
     try:
         httpd.serve_forever()
