@@ -1,8 +1,8 @@
 # EDL Feed Console (local)
 
-A web console for adding IP indicators to Palo Alto external dynamic list (EDL) feeds, run as a single Python program on your own machine. The feeds, the ledger and the audit log are plain files in a local folder. There is no cloud service, no account and nothing to install beyond Python.
+A web console for adding IP indicators to Palo Alto external dynamic list (EDL) feeds, run as a single Python program on your own machine. The feeds, the ledger and the audit log are plain files in a local folder, and the same program serves the feed files to the firewall. There is no cloud service, no account and nothing to install beyond Python.
 
-It is the same console as the [GitHub Pages](https://github.com/hdoublearp/edl-feed-console-pages) and [Azure](https://github.com/hdoublearp/edl-feed-console-azure) editions, with the same validation rules and feed format. Use it to try the console out, to maintain feed files by hand with a safety net, or as the editor for feed files that another web server publishes to the firewall.
+It is the same console as the [GitHub Pages](https://github.com/hdoublearp/edl-feed-console-pages) and [Azure](https://github.com/hdoublearp/edl-feed-console-azure) editions, with the same validation rules and feed format. The console itself is reachable only from the machine it runs on; the feed files are served read-only on a second port for the firewall.
 
 ## Quick start
 
@@ -12,7 +12,9 @@ You need Python 3.9 or later. There are no packages to install.
 python3 server.py
 ```
 
-Then open http://localhost:8766. Stop the server with Ctrl+C. Everything it stores is in the `data` folder next to `server.py`.
+Then open http://localhost:8766. The EDLs are served at `http://<this machine's address>:8767/`, for example `http://192.0.2.10:8767/temporary.txt`. Stop the server with Ctrl+C. Everything it stores is in the `data` folder next to `server.py`.
+
+The feed port listens on every network interface, so your operating system's firewall may ask whether to allow incoming connections the first time.
 
 ## Feeds
 
@@ -57,7 +59,7 @@ Entries in Temporary IOC and Isolation are removed once their block duration has
 ## Options
 
 ```bash
-python3 server.py --port 9000 --data ~/edl-data --user alice
+python3 server.py --port 9000 --feeds-port 9001 --data ~/edl-data --user alice
 ```
 
 | Option | Default | Use |
@@ -66,25 +68,52 @@ python3 server.py --port 9000 --data ~/edl-data --user alice
 | `--data` | `./data` | Folder for the feeds, ledger and audit log. Also read from `EDL_DATA_DIR`. |
 | `--user` | The account running the server | The name requests are recorded under in the ledger and audit log. Also read from `EDL_USER`. |
 | `--prune-seconds` | `60` | How often expired entries are removed. |
-| `--host` | `127.0.0.1` | Address to listen on. See the security notes before changing it. |
+| `--feeds-port` | `8767` | Port the EDLs are served on. `0` turns the feed listener off. |
+| `--feeds-host` | `0.0.0.0` | Address the feed listener uses. The default is every network interface. |
+| `--feeds-cert`, `--feeds-key` | none | Certificate and private key (PEM) to serve the EDLs over HTTPS. |
+| `--host` | `127.0.0.1` | Address the console listens on. See the security notes before changing it. |
 | `--allow-host` | none | An extra host name the console may be opened as (repeatable). |
 | `--verbose` | off | Log every HTTP request. |
 
 A feed's file name can be changed with an environment variable named `EDL_FILE_<FEED>` or `EDL_FILE_<FEED>_<TARGET>`, for example `EDL_FILE_TEMP=blocklist.txt` or `EDL_FILE_ISOLATION_INBOUND=iso-in.txt`.
 
-## Getting the feeds to a firewall
+## Serving the EDLs
 
-A firewall reads an EDL from a URL, so the feed files need to be reachable over HTTP or HTTPS from the firewall. Two ways:
+The server has two listeners:
 
-- **Publish the folder with a web server you already run** (recommended). Point it at `data/feeds/` read-only, or copy the files to it on a schedule. The console stays on `127.0.0.1`.
-- **Read them from the console.** Each feed file is also served read-only at `/feeds/<file name>`, for example `http://localhost:8766/feeds/temporary.txt`. For a firewall to reach that, the server has to listen beyond this machine (`--host`), which also exposes the console itself. Only do that on a network where everyone who can reach the port is allowed to change the feeds.
+| Listener | Default | Reachable from | Can do |
+|---|---|---|---|
+| Console | `127.0.0.1:8766` | This machine only | Everything: view, add, edit, purge. |
+| EDL feeds | `0.0.0.0:8767` | The network | Read the feed files. Nothing else. |
+
+The feed listener answers `GET /<file name>` with the feed as plain text, one entry per line, and `GET /` with the list of feed files. It serves only the feeds named in `policy.json`: not the ledger, the audit log, the console or its API, and it accepts no changes. A feed that has not been used yet is served as an empty list.
+
+On the firewall, create an External Dynamic List of type **IP List** for each feed, with the source set to its URL:
+
+| Feed | Source |
+|---|---|
+| Temporary IOC | `http://<this machine's address>:8767/temporary.txt` |
+| Permanent IOC | `http://<this machine's address>:8767/permanent.txt` |
+| Isolation, inbound | `http://<this machine's address>:8767/isolationinbound.txt` |
+| Isolation, outbound | `http://<this machine's address>:8767/isolationoutbound.txt` |
+
+The firewall fetches each list on the schedule set on the EDL object, so a change in the console reaches the firewall at its next fetch. The server has to be running for the firewall to fetch; while it is stopped, the firewall keeps the last list it read.
+
+To serve the feeds over HTTPS, pass a certificate and key in PEM format, and use `https://` in the source URLs. The firewall needs a certificate profile that trusts it:
+
+```bash
+python3 server.py --feeds-cert feeds-cert.pem --feeds-key feeds-key.pem
+```
+
+To limit the feed listener to one interface, pass that interface's address with `--feeds-host`. `--feeds-host 127.0.0.1` keeps the feeds on this machine, and `--feeds-port 0` turns the listener off. The feeds are also available on the console port at `/feeds/<file name>`, for checking from this machine.
 
 ## Security notes
 
-- **No sign-in.** The console is built to be used from the machine it runs on. Anyone who can reach its port can change the feeds, and every request is recorded under the one `--user` name. By default it listens on `127.0.0.1` only, which other machines cannot reach. If you need named users, sign-in and per-person records, use the Azure or GitHub Pages edition.
+- **The feeds are readable by anyone who can reach the feed port.** There is no password on them. They hold only addresses, with no names or reasons. Limit who can reach the port with `--feeds-host` or your network's own controls if the lists themselves are sensitive.
+- **No sign-in on the console.** The console is built to be used from the machine it runs on. Anyone who can reach its port can change the feeds, and every request is recorded under the one `--user` name. By default it listens on `127.0.0.1` only, which other machines cannot reach. If you need named users, sign-in and per-person records, use the Azure or GitHub Pages edition.
 - **Other web sites.** The server answers only requests addressed to `localhost`, `127.0.0.1`, the `--host` address or an `--allow-host` name, and accepts changes only from the console page itself. A page on another site open in the same browser cannot read the feeds or submit to them.
 - **Who can change the rules.** Anyone who can edit `policy.json` or the files in the data folder can bypass the console entirely. Protect them with ordinary file permissions.
-- **The ledger and audit log** hold names and reasons. Keep the `ledger` folder out of anything you publish; only `feeds` is meant for the firewall.
+- **The ledger and audit log** hold names and reasons. The feed listener never serves them.
 
 ## Changing the rules
 
@@ -96,7 +125,7 @@ Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `ex
 
 | Path | Contents |
 |---|---|
-| `server.py` | The program: web server and expiry timer. |
+| `server.py` | The program: console server, feed listener and expiry timer. |
 | `edl/core.py` | Validation, feed files, ledger, expiry. |
 | `edl/api.py` | Routes, request checks, audit log. |
 | `policy.json` | Feeds and the never-block list. |

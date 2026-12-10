@@ -151,7 +151,7 @@ class FileStore:
             if self.read(folder, name)[1] != etag:
                 raise Conflict()
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_name(p.name + ".tmp")
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
             tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, p)
 

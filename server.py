@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """EDL Feed Console, local edition.
 
-  python3 server.py [--port 8766] [--data DIR] [--user NAME]
+  python3 server.py [--port 8766] [--feeds-port 8767] [--data DIR] [--user NAME]
 
 Serves the console on this machine and keeps the feeds, the ledger and the audit log
-as plain files in a data directory. Needs Python 3.9 or later and nothing else.
+as plain files in a data directory. A second, read-only listener serves the feed
+files (the EDLs) to the network, so a firewall can fetch them without being able to
+reach the console. Needs Python 3.9 or later and nothing else.
 """
 import argparse
 import logging
 import os
+import ssl
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +52,42 @@ class Handler(BaseHTTPRequestHandler):
         log.debug("%s %s", self.address_string(), fmt % args)
 
 
+class FeedHandler(BaseHTTPRequestHandler):
+    """Read-only listener for the firewall: GET /<feed file name> and nothing else.
+    It cannot change anything and serves no file other than the feeds in policy.json."""
+    server_version = "EDLFeeds"
+
+    def _serve(self):
+        path = self.path.split("?", 1)[0]
+        name = path[len("/feeds/"):] if path.startswith("/feeds/") else path[1:]
+        try:
+            files = api.feed_files(core.Policy.load())
+            if name == "":
+                status, text = 200, "".join(f"/{n}\n" for n in sorted(files))
+            elif name in files:
+                # A feed that has not been used yet has no file; the firewall gets an empty list.
+                status, text = 200, core.get_store().read(*files[name])[0] or ""
+            else:
+                status, text = 404, "Not found.\n"
+        except Exception:
+            log.exception("Could not serve feed %s", name)
+            status, text = 500, "Could not read the feed.\n"
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    do_GET = do_HEAD = _serve
+
+    def log_message(self, fmt, *args):
+        log.debug("feeds %s %s", self.address_string(), fmt % args)
+
+
 def create_feed_files(policy):
     """Feeds without targets must exist before a request can add to them; create the
     missing ones empty. Existing files are never touched."""
@@ -58,7 +97,10 @@ def create_feed_files(policy):
             continue
         folder, name = core.feed_location(feed["id"])
         if store.read(folder, name)[0] is None:
-            store.write(folder, name, "", None)
+            try:
+                store.write(folder, name, "", None)
+            except core.Conflict:  # something else created it in the meantime
+                continue
             log.info("Created empty feed file %s/%s.", folder, name)
 
 
@@ -80,6 +122,12 @@ def main():
                     help="directory for feeds, ledger and audit log (default: ./data)")
     ap.add_argument("--user", default=os.environ.get("EDL_USER"),
                     help="name requests are recorded under (default: the account running the server)")
+    ap.add_argument("--feeds-port", type=int, default=8767,
+                    help="port the feed files (EDLs) are served on, read-only (default: 8767; 0 turns it off)")
+    ap.add_argument("--feeds-host", default="0.0.0.0",
+                    help="address the feed listener uses (default: 0.0.0.0, every network interface)")
+    ap.add_argument("--feeds-cert", metavar="FILE", help="TLS certificate (PEM) to serve the feeds over HTTPS")
+    ap.add_argument("--feeds-key", metavar="FILE", help="private key for --feeds-cert, if not in the same file")
     ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
                     help="extra host name the console may be opened as, e.g. edl.example.internal (repeatable)")
     ap.add_argument("--prune-seconds", type=int, default=60,
@@ -100,18 +148,33 @@ def main():
     os.environ["EDL_ALLOWED_HOSTS"] = ",".join(sorted({f"{n}:{args.port}" for n in names}
                                                       | ({n for n in names} if args.port == 80 else set())))
 
-    create_feed_files(core.Policy.load())
+    policy = core.Policy.load()
+    create_feed_files(policy)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    feeds = None
+    if args.feeds_port:
+        feeds = ThreadingHTTPServer((args.feeds_host, args.feeds_port), FeedHandler)
+        if args.feeds_cert:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(args.feeds_cert, args.feeds_key)
+            feeds.socket = ctx.wrap_socket(feeds.socket, server_side=True)
+        threading.Thread(target=feeds.serve_forever, daemon=True).start()
     stop = threading.Event()
     threading.Thread(target=prune_forever, args=(stop, max(5, args.prune_seconds)), daemon=True).start()
 
     print(f"EDL Feed Console: http://localhost:{args.port}")
+    if feeds:
+        scheme = "https" if args.feeds_cert else "http"
+        where = "this machine only" if args.feeds_host in ("127.0.0.1", "localhost", "::1") else "read-only, reachable from the network"
+        print(f"EDL feeds:        {scheme}://<this machine's address>:{args.feeds_port}/<file>  ({where})")
+        for name in sorted(api.feed_files(policy)):
+            print(f"                    /{name}")
     print(f"Data directory:   {data}")
     print(f"Recording as:     {api.operator().user}")
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("WARNING: listening beyond this machine. The console has no sign-in: anyone who can reach "
               f"{args.host}:{args.port} can change the feeds.")
-    print("Press Ctrl+C to stop.")
+    print("Press Ctrl+C to stop.", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -119,6 +182,9 @@ def main():
     finally:
         stop.set()
         httpd.server_close()
+        if feeds:
+            feeds.shutdown()
+            feeds.server_close()
 
 
 if __name__ == "__main__":

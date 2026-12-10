@@ -238,6 +238,34 @@ with tempfile.TemporaryDirectory() as d:
     check("audit records are files under the ledger folder", len(list((ledger_dir / "audit").rglob("*.json"))) == len(records))
     check("health reports storage", json.loads(call("GET", "/api/health")[1])["ok"] is True)
 
+    # The read-only feed listener the firewall reads: feed files and nothing else.
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    import server
+    feeds = ThreadingHTTPServer(("127.0.0.1", 0), server.FeedHandler)
+    threading.Thread(target=feeds.serve_forever, daemon=True).start()
+
+    def fetch(path, method="GET", data=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{feeds.server_address[1]}{path}", method=method, data=data)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+    check("feed listener serves a feed file", fetch("/temp.txt") == (200, temp()) and fetch("/feeds/temp.txt") == (200, temp()))
+    check("feed listener serves both isolation lists", fetch("/isolationoutbound.txt") == (200, blob("isolationoutbound.txt")))
+    check("feed listener lists the feeds", fetch("/") == (200, "/isolationinbound.txt\n/isolationoutbound.txt\n/perm.txt\n/temp.txt\n"))
+    check("feed listener answers HEAD without a body", fetch("/temp.txt", "HEAD") == (200, ""))
+    check("feed listener serves nothing else", all(fetch(p)[0] == 404 for p in (
+        "/edl-ledger.json", "/../ledger/edl-ledger.json", "/feeds/../ledger/edl-ledger.json", "/api/state", "/policy.json", "/index.html")))
+    check("feed listener is read-only", fetch("/api/requests", "POST", b"{}")[0] == 501 and fetch("/temp.txt", "PUT", b"x")[0] == 501)
+    (store / "isolationinbound.txt").unlink()
+    check("an unused feed is served as an empty list", fetch("/isolationinbound.txt") == (200, ""))
+    feeds.shutdown()
+    feeds.server_close()
+
     os.environ["EDL_FILE_TEMP"] = "missing.txt"
     status, out = call("POST", "/api/requests", body={**base, "entries": ["45.155.205.233"]})
     check("missing feed file fails without creating it", status == 502 and not (store / "missing.txt").exists())
