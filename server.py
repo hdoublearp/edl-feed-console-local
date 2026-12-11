@@ -96,19 +96,18 @@ class FeedHandler(BaseHTTPRequestHandler):
 
 
 def create_feed_files(policy):
-    """Feeds without targets must exist before a request can add to them; create the
-    missing ones empty. Existing files are never touched."""
+    """Create every feed file that is missing, empty: Temporary, Permanent and each
+    Isolation list. Existing files are never touched."""
     store = core.get_store()
     for feed in policy.data["feeds"]:
-        if feed.get("targets"):
-            continue
-        folder, name = core.feed_location(feed["id"])
-        if store.read(folder, name)[0] is None:
-            try:
-                store.write(folder, name, "", None)
-            except core.Conflict:  # something else created it in the meantime
-                continue
-            log.info("Created empty feed file %s/%s.", folder, name)
+        for target in [t["id"] for t in feed.get("targets", [])] or [None]:
+            folder, name = core.feed_location(feed["id"], target)
+            if store.read(folder, name)[0] is None:
+                try:
+                    store.write(folder, name, "", None)
+                except core.Conflict:  # something else created it in the meantime
+                    continue
+                log.info("Created empty feed file %s/%s.", folder, name)
 
 
 def prune_forever(stop, seconds):

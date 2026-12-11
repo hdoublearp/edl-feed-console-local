@@ -80,7 +80,7 @@ Sign-in settings are in `data/auth/auth.json`, readable only by the account that
 |---|---|---|---|
 | Temporary IOC | `temporary.txt` | Chosen duration, 1 hour to 90 days | Created empty on first start. |
 | Permanent IOC | `permanent.txt` | Never | Created empty on first start. Needs a confirmation tick. |
-| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration | Each request must tick Inbound, Outbound or both. The organization's own ranges are allowed here and in no other feed. Each file is created by the first request that uses it. |
+| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration | Each request must tick Inbound, Outbound or both. The organization's own ranges are allowed here and in no other feed. Both files are created empty on first start. |
 
 Each feed file is a plain list, one address or CIDR range per line, in the format a Palo Alto EDL of type IP List reads.
 
@@ -284,7 +284,7 @@ To limit the feed listener to one interface, pass that interface's address with 
 
 Use the [policy editor](#policy-editor) for the never-block list, the limits, the durations, the dropdown values and the feeds' names and exemptions.
 
-Which feeds exist is not editable in the console, because feed files and the ledger are tied to them. To add a feed, stop the server and edit the policy file by hand: `data/policy/policy.json` if the policy has been saved from the editor, otherwise the `policy.json` next to `server.py`. Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `exempt` (never-block ranges that do not apply to it) and `targets` (separate lists a request chooses between, as Isolation has). A new feed without targets gets a file named `<id>.txt`, created empty the next time the server starts.
+Which feeds exist is not editable in the console, because feed files and the ledger are tied to them. To add a feed, stop the server and edit the policy file by hand: `data/policy/policy.json` if the policy has been saved from the editor, otherwise the `policy.json` next to `server.py`. Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `exempt` (never-block ranges that do not apply to it) and `targets` (separate lists a request chooses between, as Isolation has). A new feed gets a file named `<id>.txt`, or one file per target named `<id><target>.txt`, created empty the next time the server starts.
 
 ## Repository layout
 
