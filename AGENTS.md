@@ -1,0 +1,159 @@
+# AGENTS.md
+
+Read this before changing anything. It records what this project is, how it was designed, the rules that hold it together, and what has and has not been verified, so you can pick up where the previous work stopped.
+
+## What this is
+
+EDL Feed Console: a web console that lets security staff add IP indicators (addresses and CIDR ranges) to Palo Alto external dynamic list (EDL) feeds. An EDL feed is a plain text file, one entry per line, that a firewall fetches from a URL on a schedule. The console's job is to make adding to those files safe: every entry is validated against a never-block policy, every change is recorded, and temporary entries expire by themselves.
+
+There are three editions of the same console, in three repositories owned by the same person. They share the page, the validator, the policy format, the feed and ledger formats and the test vectors. They differ in where they run, who the user is, and where the files live.
+
+| Edition | Repository | Runs as | Users are identified by | Feeds stored in |
+|---|---|---|---|---|
+| Pages | `hdoublearp/edl-feed-console-pages` | Static page on GitHub Pages + GitHub Actions workflows | GitHub account (issue author's repository permission) | Azure Blob Storage |
+| Azure | `hdoublearp/edl-feed-console-azure` | Azure Function App (Python) | Microsoft Entra ID sign-in, app roles | Azure Blob Storage |
+| Local | `hdoublearp/edl-feed-console-local` | One Python program, standard library only | Optional: local administrator with TOTP, optional SAML | Local files |
+
+**This repository is the local edition.**
+
+## Rules that apply to all three editions
+
+These are the invariants. Do not break them without the owner asking for it.
+
+1. **Two validators, one truth.** The Python validator is authoritative and runs on the server side. `validate.js` mirrors it in the browser for instant feedback only. Both are tested against the same `tests/vectors.json`. Any change to validation goes into both, plus new vectors, in the same change.
+2. **A request is all or nothing.** If any entry is malformed or protected, the whole request is refused and nothing is written.
+3. **The never-block list lives in `policy.json`** and is read by both the page and the server. It holds special ranges, RFC 1918, RFC 6598, public DNS resolvers, and the organization's own ranges. Ranges wider than /24 (IPv4) or /64 (IPv6) are refused (`min_prefix`).
+4. **Feeds.** `temp` (expires), `perm` (never expires, needs a confirmation tick in the page), `isolation` (expires; has two `targets`, inbound and outbound, each its own file; the request must tick at least one). Isolation `exempt`s the organization's own ranges so internal hosts can be listed there and nowhere else. Exemption is by exact match of a protected entry's CIDR, not by containment.
+5. **The ledger** (`edl-ledger.json`) records every entry: who, when, reason, expiry, originating request and, for Isolation, directions. Expiry is driven by the ledger, never by parsing the feed file.
+6. **Hand-added lines are respected.** A line someone put in a feed file by hand has no ledger record: it shows as `manual` in the viewer, is never removed by expiry, and can be removed in the viewer even if it is a protected address. Giving it a reason in the viewer adopts it with no expiry.
+7. **Feed files that must already exist are never created by a request** (Temporary and Permanent in the cloud editions), so a mistyped name fails instead of writing to a file the firewall never reads. Isolation target files are created on first use.
+8. **Writes are read-modify-write guarded by a version check** (blob ETag or file hash) and retried, so concurrent requests never lose entries.
+9. **Request bodies are untrusted input.** They are parsed as JSON and validated field by field; they are never interpolated into a shell or a path.
+10. **The page has a strict Content-Security-Policy**: no inline scripts or styles, same-origin connections only. New UI must work inside it (no inline `style=`, no inline handlers, build DOM with `textContent`, never `innerHTML` with data).
+11. **Removing an entry is always allowed; adding one is always validated.** Viewer removals skip the never-block check; viewer additions do not. Rows cannot be added to Isolation from the viewer because they would have no direction.
+
+## The page
+
+`index.html`, `app.js`, `app.css`, `theme.js`, `validate.js`. No framework, no build step, no dependencies.
+
+- Request form: feed, duration, category, source, ticket, reason, a textarea of indicators. Pasted text is tokenized and de-fanged (`[.]`, `(.)`, `[dot]`, `[:]`).
+- Live results list under the textarea: accepted, rejected with the reason, duplicates.
+- Never-block policy panel: every protected entry as a chip, grouped. Chips exempt for the selected feed are green (`chip--exempt`). **A chip glows red (`chip--hit`) while an entered indicator is refused because of it**: `validate()` returns `match` (the policy entry's `cidr`) on a `protected` failure and `runValidation()` toggles the class.
+- IOC viewer dialog: one tab per feed, editable table, filter, CSV download, Save sends one `edit` request.
+- Purge stale: runs expiry now. Light/dark theme follows the system, with a toggle remembered in `localStorage`.
+
+When you change the page, change it in all three repositories unless the change is edition-specific. `validate.js` and `tests/vectors.json` logic must stay identical across editions (the vectors differ only in which placeholder organization ranges they use).
+
+## Placeholders, and what must never be committed
+
+These repositories are public and were prepared for sharing. They contain no real organization names, tenant or subscription IDs, storage account names, host names, people, or address ranges, and they must stay that way.
+
+- Placeholder naming scheme for Azure resources: `edl-console-rg` (resource group), `edl-console-nsp` (network security perimeter), `edl-console-nsp-profile`, `edl-console-identity`, `<SUBSCRIPTION_ID>`, `YOUR-ORG/edl-console`.
+- Organization ranges in `policy.json` are placeholders: the documentation ranges `198.51.100.0/24` and `203.0.113.0/24`. The tests use these addresses.
+- Never commit a data folder, a ledger, an audit record, a feed with real indicators, a token, a certificate or a key. If the owner gives you real values to test with, keep them out of the repository.
+- Commits are authored as `hdoublearp` with that account's GitHub noreply address. Do not put a personal or work email in history.
+- License: MIT, copyright `hdoublearp`.
+
+## How to work here
+
+- Run the tests before and after every change (commands below). Add a test for anything you add.
+- Prefer verifying in a real browser over reasoning about the page. Say plainly what you could not verify.
+- Keep the README accurate in the same change. The READMEs are written for someone setting the console up cold: plain sentences, exact commands, no internal shorthand.
+- Do not add dependencies or a build step to the page.
+- Commit and push only when the owner asks.
+
+## This edition: local Python program
+
+### Layout
+
+| Path | Contents |
+|---|---|
+| `server.py` | The program. Console listener, read-only feed listener, expiry timer, command-line options. |
+| `edl/core.py` | Validation, feed files (`FileStore`), ledger, expiry. |
+| `edl/api.py` | `handle(method, path, headers, body, client)`: host and origin checks, sign-in gating, routes, audit. |
+| `edl/auth.py` | Sign-in settings file, password hashing, TOTP, QR code generator, sessions, first-run setup. Standard library only. |
+| `edl/saml.py` | SAML 2.0 service provider. Needs the optional `signxml` package. |
+| `policy.json` | Never-block policy and feeds. |
+| `web/` | The page (`index.html`, `app.js`), the sign-in page (`login.html`, `auth.js`), shared `app.css`, `theme.js`, `validate.js`. |
+| `requirements-saml.txt` | The one optional dependency. |
+| `tests/` | `test_edl.py`, `test_auth.py`, `test_validate.js`, `vectors.json`. |
+
+### Hard constraints
+
+- **Standard library only**, Python 3.9 or later. The single exception is `signxml` for SAML, which stays optional: without it everything else must work and the SAML dialog must say what to install. Do not add another dependency without the owner asking.
+- The reference machine's Python is 3.9 linked against LibreSSL, where `hashlib.scrypt` does not exist. That is why passwords use PBKDF2. Do not use `scrypt`, `match` statements, or anything newer than 3.9.
+
+### Two listeners
+
+| Listener | Default | Purpose |
+|---|---|---|
+| Console | `127.0.0.1:8766` | The page and its API. Everything that can change something. Optional HTTPS with `--cert`/`--key`. |
+| EDL feeds | `0.0.0.0:8767` | Read-only. `GET /<feed file>` and `GET /` (list). Serves only files named by `policy.json`; an unused feed is served as an empty list. Optional HTTPS with `--feeds-cert`/`--feeds-key`; `--feeds-port 0` turns it off. |
+
+The feed listener exists so a firewall can fetch the EDLs without being able to reach the console. Never add a write path, the ledger, or the API to it.
+
+### Storage
+
+Everything is under the data folder (`./data`, or `--data`, or `EDL_DATA_DIR`): `feeds/*.txt`, `ledger/edl-ledger.json`, `ledger/audit/<year>/<month>/<id>.json`, `auth/auth.json`. `FileStore` writes atomically (temp file named with the process ID, then `os.replace`) under a lock, and a write fails with `Conflict` if the file changed since it was read. Feed file names: `temporary.txt`, `permanent.txt`, otherwise `<feed><target>.txt`; `EDL_FILE_<FEED>[_<TARGET>]` overrides. Feeds without targets are created empty at start. Expiry runs at start and every 60 seconds (`--prune-seconds`).
+
+### Sign-in
+
+`auth.json` has no `mode` until the first-run choice is made. Then `mode` is `none` or `local`.
+
+- **Before the choice:** only `/login`, its assets and the setup calls answer. Setup calls are accepted only from a loopback client address.
+- **`none`:** no sign-in. Requests are recorded under `--user` / `EDL_USER` / the OS account. An administrator can be added later from the machine itself (`/login?setup`).
+- **`local`:** a session is required. Sources of a session:
+  - Local administrator: user name, password, and a TOTP code, checked together; the answer never says which was wrong. Passwords: PBKDF2-HMAC-SHA256, 600,000 rounds, 16-byte random salt, constant-time compare, and a dummy hash is checked for unknown names. TOTP: RFC 6238, SHA-1, 6 digits, 30 seconds, one step either side, and a step can be used once (`totp_last_step`). Five failures lock sign-in for 60 seconds.
+  - SAML: role `operator`. Operators can view and change feeds; only the local administrator (role `admin`) can read or change the SAML settings.
+- **Enrolment:** `setup_begin` validates the name and password and returns a secret, the `otpauth://` address and a QR matrix; nothing is written until `setup_finish` proves a code. The QR generator in `auth.py` is hand-written (byte mode, level L, versions 1 to 6, at most 134 bytes); the user name is limited to 32 safe characters so the address always fits.
+- **Sessions:** in memory, 8 hours, cookie `edl_session` with `HttpOnly`, `SameSite=Lax` (Lax, not Strict, because the SAML answer arrives as a cross-site POST followed by a redirect), `Secure` when the console is served over HTTPS.
+- **Recovery:** `python3 server.py --reset-auth` deletes `auth.json`.
+- The TOTP secret is stored in the clear in `auth.json` (mode 0600) because the server must compute codes from it.
+
+### SAML, and why it is written the way it is
+
+Checking an XML signature safely cannot be hand-rolled, so `saml.py` uses `signxml` and is strict about what it trusts:
+
+- The signature must verify against a certificate saved in the settings. A certificate inside the message is ignored. Only RSA and ECDSA with SHA-256 or stronger are accepted.
+- It looks for a signature on the Response, then on the Assertion directly inside it, and **reads every value from the element `signxml` returns as signed**, never from the document as received. This is what defeats signature-wrapping; `tests/test_auth.py` has two wrapping forgeries that must keep failing.
+- The assertion must: come from the configured issuer; name this console as audience; have a bearer confirmation addressed to this console's ACS URL; be inside its validity window (120 seconds of clock skew); answer an AuthnRequest this server issued in the last 10 minutes (`InResponseTo`); and not have been seen before.
+- SP-initiated only, HTTP-Redirect out and HTTP-POST back. Not supported, on purpose: IdP-initiated sign-in, encrypted assertions, single logout, signed AuthnRequests.
+- `/saml/acs` is the one POST that does not require the console header, because the identity provider's page posts it. Its request-size limit is higher than the API's.
+- The console address saved in the SAML settings is added to the accepted `Host` names.
+
+### Request checks in `api.handle()`
+
+- `Host` must be one the server was started for (`localhost`, `127.0.0.1`, `[::1]`, `--host`, `--allow-host`, or the SAML console address). This blocks DNS rebinding.
+- State-changing calls need `X-EDL-Console: 1`, a JSON content type, and an `Origin` equal to `Host`.
+- `is_local(client)` decides whether first-run setup is offered. Behind a same-machine reverse proxy every client looks local; the README warns about it.
+
+### Tests
+
+```bash
+python3 tests/test_edl.py
+```
+
+```bash
+python3 tests/test_auth.py
+```
+
+```bash
+node tests/test_validate.js
+```
+
+`test_edl.py` skips sign-in (`auth.setup_skip()`) and prints one expected traceback. `test_auth.py` covers setup, hashing, TOTP against the RFC vectors, lockout, sessions and, when `signxml` is importable, SAML against a test identity provider it builds with a throwaway key. To run the SAML part, use an environment with `pip install -r requirements-saml.txt`. Its log lines about refused sign-ins are expected.
+
+### What has and has not been verified
+
+- Verified: all three test suites, with and without `signxml`; QR codes of every supported size decoded by an independent reader; in a browser: first-open choice, administrator creation and enrolment, sign-in, wrong-password refusal, saving SAML settings, sign-out, the single sign-on button, adding indicators, the viewer, expiry, and the feed listener over HTTP and HTTPS.
+- Not verified: SAML against a real identity provider (Entra ID, Okta, Google); the full single sign-on round trip in a browser; the console's own HTTPS option (`--cert`/`--key`); behaviour when the identity provider's certificate has expired; a real firewall fetching the feeds.
+- Known limitation: TLS handshakes happen on the accepting thread of Python's `ThreadingHTTPServer`, so one stalled client can delay others. Acceptable for a local tool; put a real web server in front for anything more.
+
+## Ideas that were considered and left out
+
+Do not add these unprompted; ask first.
+
+- Per-user accounts or role management inside the local edition (it has one administrator plus SAML operators by design).
+- Restricting SAML sign-in by group or attribute inside the console (assignment at the identity provider does this).
+- A password on the local feed listener (firewalls can use one, but it was not asked for).
+- Creating Azure storage, perimeters or Log Analytics workspaces from the templates and guides (they assume existing ones).
