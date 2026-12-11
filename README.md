@@ -12,7 +12,7 @@ You need Python 3.9 or later. There are no packages to install.
 python3 server.py
 ```
 
-Then open http://localhost:8766. The first time, the console asks how people should get in; see [Sign-in](#sign-in). The EDLs are served at `http://<this machine's address>:8767/`, for example `http://192.0.2.10:8767/temporary.txt`. Stop the server with Ctrl+C. Everything it stores is in the `data` folder next to `server.py`.
+Then open http://localhost:8766. The first time, the console asks how people should get in; see [Sign-in](#sign-in). After that it opens on the [Overview](#overview); select **Blocking** in the header to add indicators. The EDLs are served at `http://<this machine's address>:8767/`, for example `http://192.0.2.10:8767/temporary.txt`. Stop the server with Ctrl+C. Everything it stores is in the `data` folder next to `server.py`.
 
 The feed port listens on every network interface, so your operating system's firewall may ask whether to allow incoming connections the first time.
 
@@ -84,9 +84,53 @@ Sign-in settings are in `data/auth/auth.json`, readable only by the account that
 
 Each feed file is a plain list, one address or CIDR range per line, in the format a Palo Alto EDL of type IP List reads.
 
-The never-block list (RFC 1918, RFC 6598, the organization's own ranges, public DNS resolvers, 0.0.0.0 and other special ranges) is in `policy.json`. A request containing any protected or malformed entry is refused as a whole and nothing is written. So is any range wider than /24 for IPv4 or /64 for IPv6.
+The never-block list (RFC 1918, RFC 6598, the organization's own ranges, public DNS resolvers, 0.0.0.0 and other special ranges) is the policy, which you change in the [policy editor](#policy-editor). A request containing any protected or malformed entry is refused as a whole and nothing is written. So is any range wider than /24 for IPv4 or /64 for IPv6.
 
-`policy.json` ships with two example organization ranges, `198.51.100.0/24` and `203.0.113.0/24`. Replace them with your own under `protected`, and in the Isolation feed's `exempt` list.
+The policy ships with two example organization ranges, `198.51.100.0/24` and `203.0.113.0/24`. Replace them with your own in the policy editor: on the **Never-block list** tab, and on the **Feeds** tab where Isolation allows them.
+
+## Overview
+
+The console opens on **Overview**, a live picture of the server and its feeds. Nothing on it changes anything.
+
+| Card | Shows |
+|---|---|
+| Tiles | Number of feeds, total entries, entries pending expiration, entries expiring in the next 24 hours, current sessions, and requests in the last minute. |
+| Feeds | One row per feed file, including imported and ASN feeds: entries, how many are pending expiration, when the next one expires, when the file last changed, how often it has been fetched and by which address last, and a trend of its entry count over the last week. |
+| Live requests | Every HTTP request as it arrives, on the console and on the feed listener, with the time, the address it came from, the method, path, status and duration. **Pause** stops the list moving. |
+| Server | When it started, how long it has run, the two listeners, sign-in mode, policy version, requests served, peak memory, and the size and location of the data folder. |
+| Sessions | Who is signed in and when each session ends. Without sign-in, the browsers that used the console in the last 5 minutes. |
+
+*Pending expiration* counts entries that have an expiry time still to come. An entry whose time has passed but that the expiry check has not yet removed is shown as *due*.
+
+What is kept and what is not:
+
+- **Live requests and sessions are held in memory only.** The server keeps the last 250 requests and a short list of recently seen addresses. They are not written anywhere and start again from nothing when the server restarts. The cost is a few kilobytes.
+- **Feed metrics are stored.** Every 15 minutes the server saves each feed's entry count, and the running total of fetches per feed, to `data/metrics/feeds.json`. A week of samples is kept. This is what the trend column draws, and it survives a restart.
+
+The page asks the server for new requests every 2 seconds and for feed figures every 10, and only while the Overview is on screen and the browser tab is visible. Its own polling is left out of the live list.
+
+## Policy editor
+
+The never-block list and the request limits can be changed in the console, without editing a file.
+
+Who can use it: the local administrator. If sign-in is off, whoever is using the console. People who come in through single sign-on can use the feeds but cannot change the policy.
+
+1. Point at the policy pill in the header (**Policy v1 active**). It turns into **Edit policy v1**; select it. The **Edit policy** button on the never-block card in the Blocking view opens the same editor.
+2. Change what you need. The editor is a set of tables, one per tab, that work like the IOC viewer: type in a cell, **Add row**, **✕** to remove a row, **Filter** to find one.
+3. Select **Save**. The policy becomes the next version straight away: the pill shows the new number, the request form and its live validation use the new rules, and the server checks every later request against them.
+
+| Tab | Contents |
+|---|---|
+| Never-block list | One address or CIDR range per row, with a description and the group it is shown under. |
+| Limits | The widest range one request may block (IPv4 and IPv6), the most entries in one request, the longest reason, the default block duration, and whether IPv6 is accepted. |
+| Durations | The block durations offered, in hours, and how each is shown. |
+| Categories, Sources | The choices offered on the request form. |
+| Feeds | Each feed's name and description, and the never-block ranges that are allowed in that feed (as the organization's own ranges are in Isolation). Which feeds exist cannot be changed here. |
+| Versions | Every saved version with who saved it and when. **Load into editor** puts an earlier version in the editor; it becomes active, as a new version, when you save. |
+
+A save is refused, and nothing changes, if a range is not a valid address or CIDR, has host bits set, appears twice, has no description, or if a feed allows a range that is not on the never-block list. The message says which row. If someone else saved while you were editing, your save is refused so their change is not overwritten.
+
+Every save and every refused save is in the request log. The saved policy is `data/policy/policy.json` and earlier versions are in `data/policy/history/`. Until the first save the console uses the `policy.json` that came with it; after that, the saved one. To go back to the shipped policy, stop the server and delete `data/policy/policy.json`.
 
 ## Feed aggregator and BGP ASN feeds
 
@@ -134,11 +178,14 @@ Every import, removal and change of time is recorded in the request log. Automat
 
 ## Using the console
 
-- **Add indicators:** choose the feed and block duration, enter the indicators and a reason, select **Review & submit**, then **Submit**. Accepted entries are appended to the end of the feed file.
+- **Overview:** the main page. See [Overview](#overview).
+- **Blocking:** the request form, live validation and the never-block policy.
+- **Add indicators:** in **Blocking**, choose the feed and block duration, enter the indicators and a reason, select **Review & submit**, then **Submit**. Accepted entries are appended to the end of the feed file.
 - **IOC viewer:** a table for each feed with indicator, reason, expiry, who added it, when, and the originating request. It can be filtered and downloaded as CSV. It is editable: change a reason, remove a row or add a row, then select **Save**. Added rows go through the same validation as the request form. Isolation entries are added from the request form, where the direction is chosen.
 - **Feed aggregator** and **BGP ASN:** feeds the console keeps up to date by itself. See [Feed aggregator and BGP ASN feeds](#feed-aggregator-and-bgp-asn-feeds).
 - **Purge stale:** removes entries that have already expired, immediately.
 - **Request log:** the latest 50 requests, including refused ones.
+- **Policy editor:** point at the policy pill in the header. See [Policy editor](#policy-editor).
 - **Theme:** the console follows the system light or dark setting; the button at the right of the header switches it.
 
 ## Where everything is stored
@@ -151,6 +198,9 @@ All of it is under the data folder (`./data` unless you pass `--data`):
 | `imported/*.txt` | Feeds the aggregator imports. |
 | `asn/as<number>.txt` | BGP ASN feeds. |
 | `sources/sources.json` | The imported feeds and AS numbers, with the result of their last update. |
+| `policy/policy.json` | The policy saved from the policy editor. Absent until the first save. |
+| `policy/history/v<number>.json` | Every earlier version of the policy. |
+| `metrics/feeds.json` | Each feed's entry count every 15 minutes for the last week, and fetch totals. Safe to delete. |
 | `cache/` | The registry files ASN feeds are built from. Safe to delete. |
 | `ledger/edl-ledger.json` | Every entry with who added it, when, the reason, its expiry and, for Isolation, its directions. |
 | `ledger/audit/<year>/<month>/<request id>.json` | One record per request, including refused and failed ones. |
@@ -226,14 +276,15 @@ To limit the feed listener to one interface, pass that interface's address with 
 - **With sign-in over the network.** Use `--cert` and `--key`. Without HTTPS, passwords and sessions cross the network unencrypted; the server warns about this at start.
 - **First-open setup** is only accepted from a browser on the machine itself. If you put a proxy in front of the console on the same machine, every visitor looks local to it: complete the setup before exposing the proxy.
 - **Other web sites.** The server answers only requests addressed to `localhost`, `127.0.0.1`, the `--host` address, an `--allow-host` name or the address saved in the single sign-on settings, and accepts changes only from the console page itself. A page on another site open in the same browser cannot read the feeds or submit to them.
-- **Who can change the rules.** Anyone who can edit `policy.json` or the files in the data folder can bypass the console entirely. Protect them with ordinary file permissions.
+- **Who can change the rules.** In the console, only the local administrator can save the policy (or, without sign-in, anyone who can reach the console). Outside it, anyone who can edit the files in the data folder can bypass the console entirely. Protect them with ordinary file permissions.
+- **The Overview shows addresses.** Anyone who can use the console sees the addresses of recent requests and the names of signed-in people. Nothing of it is stored.
 - **The ledger and audit log** hold names and reasons. The feed listener never serves them.
 
 ## Changing the rules
 
-Edit `policy.json`: protected ranges, widest allowed prefix (`min_prefix`), duration options, dropdown values, `max_entries`, and the feeds themselves. The page and the server both read this file; the change takes effect on the next page load, with no restart.
+Use the [policy editor](#policy-editor) for the never-block list, the limits, the durations, the dropdown values and the feeds' names and exemptions.
 
-Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `exempt` (protected ranges that do not apply to it) and `targets` (separate lists a request chooses between, as Isolation has). A new feed without targets gets a file named `<id>.txt`, created empty the next time the server starts.
+Which feeds exist is not editable in the console, because feed files and the ledger are tied to them. To add a feed, stop the server and edit the policy file by hand: `data/policy/policy.json` if the policy has been saved from the editor, otherwise the `policy.json` next to `server.py`. Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `exempt` (never-block ranges that do not apply to it) and `targets` (separate lists a request chooses between, as Isolation has). A new feed without targets gets a file named `<id>.txt`, created empty the next time the server starts.
 
 ## Repository layout
 
@@ -242,13 +293,16 @@ Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `ex
 | `server.py` | The program: console server, feed listener, expiry timer and feed refresh timer. |
 | `edl/core.py` | Validation, feed files, ledger, expiry. |
 | `edl/api.py` | Routes, request checks, audit log. |
+| `edl/live.py` | The in-memory record of recent requests and sessions for the Overview. |
+| `edl/metrics.py` | Feed statistics and the stored feed metrics. |
+| `edl/policy_edit.py` | Checking and saving the policy, and its versions. |
 | `edl/sources.py` | Feed aggregator and BGP ASN feeds: fetching, screening, the daily rebuild. |
 | `edl/auth.py` | Administrator, password hashing, one-time codes, QR code, sessions. |
 | `edl/saml.py` | SAML single sign-on (needs `signxml`). |
 | `requirements-saml.txt` | The optional package for SAML. |
-| `policy.json` | Feeds and the never-block list. |
+| `policy.json` | The policy the console starts with: feeds and the never-block list. |
 | `web/` | The page. |
-| `tests/` | Validator vectors, an end-to-end test of the API against a temporary folder, sign-in tests including SAML against a test identity provider, and tests of the aggregator and ASN feeds that fetch nothing from the network. |
+| `tests/` | Validator vectors, an end-to-end test of the API against a temporary folder, sign-in tests including SAML against a test identity provider, tests of the aggregator and ASN feeds that fetch nothing from the network, and tests of the overview and the policy editor. |
 
 ## Tests
 
@@ -265,10 +319,14 @@ python3 tests/test_sources.py
 ```
 
 ```bash
+python3 tests/test_console.py
+```
+
+```bash
 node tests/test_validate.js
 ```
 
-The first prints one expected error traceback, from the check that a missing feed file is not created, and ends with `py: all passed`. The second logs the refused sign-ins it provokes and ends with `auth: all passed`; its SAML checks run only when `signxml` is installed. The third logs the failed fetches it provokes and ends with `sources: all passed`.
+The first prints one expected error traceback, from the check that a missing feed file is not created, and ends with `py: all passed`. The second logs the refused sign-ins it provokes and ends with `auth: all passed`; its SAML checks run only when `signxml` is installed. The third logs the failed fetches it provokes and ends with `sources: all passed`. The fourth ends with `console: all passed`, after one expected traceback from the check that an unreadable saved policy falls back to the shipped one.
 
 ## License
 

@@ -22,7 +22,7 @@ These are the invariants. Do not break them without the owner asking for it.
 
 1. **Two validators, one truth.** The Python validator is authoritative and runs on the server side. `validate.js` mirrors it in the browser for instant feedback only. Both are tested against the same `tests/vectors.json`. Any change to validation goes into both, plus new vectors, in the same change.
 2. **A request is all or nothing.** If any entry is malformed or protected, the whole request is refused and nothing is written.
-3. **The never-block list lives in `policy.json`** and is read by both the page and the server. It holds special ranges, RFC 1918, RFC 6598, public DNS resolvers, and the organization's own ranges. Ranges wider than /24 (IPv4) or /64 (IPv6) are refused (`min_prefix`).
+3. **The never-block list lives in the policy** (`policy.json`, or the version saved from the policy editor) and is read by both the page and the server. It holds special ranges, RFC 1918, RFC 6598, public DNS resolvers, and the organization's own ranges. Ranges wider than /24 (IPv4) or /64 (IPv6) are refused (`min_prefix`).
 4. **Feeds.** `temp` (expires), `perm` (never expires, needs a confirmation tick in the page), `isolation` (expires; has two `targets`, inbound and outbound, each its own file; the request must tick at least one). Isolation `exempt`s the organization's own ranges so internal hosts can be listed there and nowhere else. Exemption is by exact match of a protected entry's CIDR, not by containment.
 5. **The ledger** (`edl-ledger.json`) records every entry: who, when, reason, expiry, originating request and, for Isolation, directions. Expiry is driven by the ledger, never by parsing the feed file.
 6. **Hand-added lines are respected.** A line someone put in a feed file by hand has no ledger record: it shows as `manual` in the viewer, is never removed by expiry, and can be removed in the viewer even if it is a protected address. Giving it a reason in the viewer adopts it with no expiry.
@@ -36,6 +36,8 @@ These are the invariants. Do not break them without the owner asking for it.
 
 `index.html`, `app.js`, `app.css`, `theme.js`, `validate.js`. No framework, no build step, no dependencies.
 
+- Two views switched from the header: **Overview** (the main page: tiles, feeds table, live activity, server, sessions) and **Blocking** (everything below). Cards animate in when the view changes.
+- Policy pill in the header: shows the active version; for someone who may edit, hovering turns it into the way in to the policy editor.
 - Request form: feed, duration, category, source, ticket, reason, a textarea of indicators. Pasted text is tokenized and de-fanged (`[.]`, `(.)`, `[dot]`, `[:]`).
 - Live results list under the textarea: accepted, rejected with the reason, duplicates.
 - Never-block policy panel: every protected entry as a chip, grouped. Chips exempt for the selected feed are green (`chip--exempt`). **A chip glows red (`chip--hit`) while an entered indicator is refused because of it**: `validate()` returns `match` (the policy entry's `cidr`) on a `protected` failure and `runValidation()` toggles the class.
@@ -71,13 +73,16 @@ These repositories are public and were prepared for sharing. They contain no rea
 | `server.py` | The program. Console listener, read-only feed listener, expiry timer, feed refresh timer, command-line options. |
 | `edl/core.py` | Validation, feed files (`FileStore`), ledger, expiry. |
 | `edl/api.py` | `handle(method, path, headers, body, client)`: host and origin checks, sign-in gating, routes, audit. |
+| `edl/live.py` | In-memory record of recent requests, addresses and users for the Overview. |
+| `edl/metrics.py` | Feed statistics; the stored 15-minute samples and fetch totals. |
+| `edl/policy_edit.py` | Checks a policy sent by the editor, saves it as the next version, keeps history. |
 | `edl/sources.py` | Feed aggregator and BGP ASN feeds: settings file, fetching, registry parsing, screening, `run_due()`. |
 | `edl/auth.py` | Sign-in settings file, password hashing, TOTP, QR code generator, sessions, first-run setup. Standard library only. |
 | `edl/saml.py` | SAML 2.0 service provider. Needs the optional `signxml` package. |
 | `policy.json` | Never-block policy and feeds. |
 | `web/` | The page (`index.html`, `app.js`), the sign-in page (`login.html`, `auth.js`), shared `app.css`, `theme.js`, `validate.js`. |
 | `requirements-saml.txt` | The one optional dependency. |
-| `tests/` | `test_edl.py`, `test_auth.py`, `test_sources.py`, `test_validate.js`, `vectors.json`. |
+| `tests/` | `test_edl.py`, `test_auth.py`, `test_sources.py`, `test_console.py`, `test_validate.js`, `vectors.json`. |
 
 ### Hard constraints
 
@@ -95,7 +100,32 @@ The feed listener exists so a firewall can fetch the EDLs without being able to 
 
 ### Storage
 
-Everything is under the data folder (`./data`, or `--data`, or `EDL_DATA_DIR`): `feeds/*.txt`, `ledger/edl-ledger.json`, `ledger/audit/<year>/<month>/<id>.json`, `auth/auth.json`, and for the aggregator and ASN feeds `imported/*.txt`, `asn/as<number>.txt`, `sources/sources.json`, `cache/`. `FileStore` writes atomically (temp file named with the process ID, then `os.replace`) under a lock, and a write fails with `Conflict` if the file changed since it was read. Feed file names: `temporary.txt`, `permanent.txt`, otherwise `<feed><target>.txt`; `EDL_FILE_<FEED>[_<TARGET>]` overrides. Feeds without targets are created empty at start. Expiry runs at start and every 60 seconds (`--prune-seconds`).
+Everything is under the data folder (`./data`, or `--data`, or `EDL_DATA_DIR`): `feeds/*.txt`, `ledger/edl-ledger.json`, `ledger/audit/<year>/<month>/<id>.json`, `auth/auth.json`, and for the aggregator and ASN feeds `imported/*.txt`, `asn/as<number>.txt`, `sources/sources.json`, `cache/`, and `policy/policy.json`, `policy/history/`, `metrics/feeds.json`. `FileStore` writes atomically (temp file named with the process ID, then `os.replace`) under a lock, and a write fails with `Conflict` if the file changed since it was read. Feed file names: `temporary.txt`, `permanent.txt`, otherwise `<feed><target>.txt`; `EDL_FILE_<FEED>[_<TARGET>]` overrides. Feeds without targets are created empty at start. Expiry runs at start and every 60 seconds (`--prune-seconds`).
+
+### Overview: live requests, sessions, stored feed metrics
+
+The main view. Three modules, each with one job:
+
+- **`edl/live.py`** is memory only and deliberately tiny: a `deque(maxlen=250)` of request tuples, request counts in 5-second buckets (5 minutes kept), and dictionaries of recently seen addresses and users capped at 512 and trimmed by age. `record()` is called once per request: by `api.handle()` for the console and by `FeedHandler` in `server.py` for the feed listener. `/api/live` and `/api/overview` are in `QUIET` and never recorded, so the page's own polling does not fill the list. Paths are cut to 120 characters and stripped of control characters before they are kept. The owner asked for this not to be saved and not to cost more than a nominal amount: do not persist it, do not make the queues unbounded.
+- **`edl/metrics.py`** is the stored part. `feed_stats()` builds one record per feed file from `core.build_state()` (entries, `pending` = expiry still to come, `expiring_24h`, `expired` = due but not yet pruned, `untracked` = hand-added) plus the imported and ASN feeds from `sources.listing()`. `sample()` runs on the expiry timer and, every 15 minutes, appends `[epoch, {file: count}]` to `metrics/feeds.json` (672 samples, one week) and folds in the per-feed fetch counts that `live` has not stored yet. `trends()` thins the samples to about 56 points per feed.
+- **`api.py`** assembles `/api/overview` (`metrics.overview()` cached for 3 seconds, `server_view()`, `live_view()`) and `/api/live?since=<seq>`. `handle()` is now a thin wrapper: it splits the query string off the path, calls `_handle()`, and records the request. `server.py` passes the path with its query.
+- **Sessions:** with sign-in on, `auth.sessions()` (never the tokens). With sign-in off, the count is addresses that used the console in the last 5 minutes.
+- **Page:** `startOverview()` polls `/api/overview` every 10 seconds and `/api/live?since=` every 2, only while the view is shown and `document.hidden` is false. New rows are inserted at the top (100 kept in the DOM). The sparkline and rate bars are SVG built with attributes only, to stay inside the Content-Security-Policy.
+- `server_view()` returns `fetch_stats` (is there a feed listener whose fetches we can count) and `feed_link`; the page hides the fetch columns when `fetch_stats` is false. The cloud editions use this, since their feeds are served by something the console cannot see.
+
+### Views and animation
+
+`<main>` holds two `.view.layout` containers, `viewOverview` and `viewBlocking`; `showView()` hides one and shows the other, sets `aria-current` on the header's `.btn--nav` buttons, and keeps `#overview` / `#blocking` in the address. The entrance animation is pure CSS: `.view .card { animation: card-in … both }` with a staggered delay per card. Un-hiding a view restarts it, so there is no animation code in `app.js`. `prefers-reduced-motion` switches it off through the existing global rule. Dialogs (viewer, aggregator, ASN, log, policy editor) are not views.
+
+### Policy editor and versions (`edl/policy_edit.py`)
+
+- The active policy is `policy/policy.json` in the data folder if it exists, otherwise the shipped `policy.json`. `core.Policy.load()` decides, on every request, so a save takes effect at once on both listeners. An unreadable saved policy falls back to the shipped one and logs it.
+- `check(new, current)` rebuilds the policy field by field from what the editor sent, starting from a copy of the current one: anything the editor does not offer cannot be changed. **Which feeds exist, whether they expire, and their targets are taken from the current policy**, never from the request, because feed files and the ledger are keyed by feed id. An `exempt` entry must be exactly a never-block entry. The cleaned policy must construct a `core.Policy`.
+- `save()` refuses if `base_version` is not the current version (someone else saved), writes version N+1 with `updated_at` / `updated_by`, and keeps both the replaced version and the new one under `policy/history/v<6 digits>.json`. The first save therefore archives the shipped policy as version 1.
+- Who may save: `api.can_edit_policy()`, which is `role == "admin"`: the local administrator, or the single operator when sign-in is off. SAML users are `operator` and get 403. `/api/me` reports it as `can.policy`.
+- Routes: `GET /api/policy` (policy, `can_edit`, history), `GET /api/policy?version=N`, `POST /api/policy` `{base_version, policy}` (body limit `MAX_POLICY_BODY`, audited as `policy-save` whether applied, rejected or denied). `GET /policy.json` serves the active policy.
+- Page: the header pill is a `<button>`; for someone who may edit it gets `status--edit`, and CSS swaps its text for "Edit policy vN" on hover or focus. **The editor shows no JSON or markup**: one table per part of the policy (`PTABS`), a small form for the limits, and a Versions tab. `applyPolicy()` is the single place that puts a policy on the page (validator, pill, dropdowns, never-block chips); `enhanceSelect()` can be called again and replaces its earlier dropdown. Accent color `--pol` (pink).
+- `validate.js` and the vectors are untouched by this: the policy's shape is the same, only where it is loaded from changed.
 
 ### Feed aggregator and BGP ASN feeds (`edl/sources.py`)
 
@@ -163,14 +193,19 @@ python3 tests/test_sources.py
 ```
 
 ```bash
+python3 tests/test_console.py
+```
+
+```bash
 node tests/test_validate.js
 ```
 
-`test_edl.py` skips sign-in (`auth.setup_skip()`) and prints one expected traceback. `test_auth.py` covers setup, hashing, TOTP against the RFC vectors, lockout, sessions and, when `signxml` is importable, SAML against a test identity provider it builds with a throwaway key. To run the SAML part, use an environment with `pip install -r requirements-saml.txt`. Its log lines about refused sign-ins are expected. `test_sources.py` covers the aggregator and ASN feeds with a fake fetcher and two small registry files; its log lines about failed fetches are expected.
+`test_edl.py` skips sign-in (`auth.setup_skip()`) and prints one expected traceback. `test_auth.py` covers setup, hashing, TOTP against the RFC vectors, lockout, sessions and, when `signxml` is importable, SAML against a test identity provider it builds with a throwaway key. To run the SAML part, use an environment with `pip install -r requirements-saml.txt`. Its log lines about refused sign-ins are expected. `test_sources.py` covers the aggregator and ASN feeds with a fake fetcher and two small registry files; its log lines about failed fetches are expected. `test_console.py` covers the overview figures, the live record's limits, the stored metrics and the policy editor's checks, versions and permissions; it prints one expected traceback.
 
 ### What has and has not been verified
 
 - Verified: all three test suites, with and without `signxml`; QR codes of every supported size decoded by an independent reader; in a browser: first-open choice, administrator creation and enrolment, sign-in, wrong-password refusal, saving SAML settings, sign-out, the single sign-on button, adding indicators, the viewer, expiry, and the feed listener over HTTP and HTTPS.
+- Verified for the overview and policy editor: `test_console.py`; in a browser, the Overview with real entries and feed fetches (tiles, feeds table, live rows from both listeners, server and session cards), switching to Blocking with the cards animating, opening the editor from the header pill, a refused save (host bits) with its message, a save to version 2 with the pill, the form's validation and the never-block chips following at once, loading version 1 back and saving it as version 3, both themes. Not verified: the pill's hover state with a real pointer (the CSS rule was checked, the click path was exercised), the trend column with more than a few minutes of samples, and the editor as a SAML operator in a browser (the 403 is unit-tested).
 - Verified for the aggregator and ASN feeds: `test_sources.py`; in a browser, importing a list from a local test server, following three AS numbers built from the real registry files (ARIN directly, RIPE NCC through a mirror), setting the daily time, rebuild, removal, the request log entries, both themes, and the files on the feed listener. Not verified: the daily rebuild firing at its set time on a long-running server (the due-time logic is unit-tested), and the aggregator against a large public list.
 - Not verified: SAML against a real identity provider (Entra ID, Okta, Google); the full single sign-on round trip in a browser; the console's own HTTPS option (`--cert`/`--key`); behaviour when the identity provider's certificate has expired; a real firewall fetching the feeds.
 - Known limitation: TLS handshakes happen on the accepting thread of Python's `ThreadingHTTPServer`, so one stalled client can delay others. Acceptable for a local tool; put a real web server in front for anything more.
@@ -179,6 +214,8 @@ node tests/test_validate.js
 
 Do not add these unprompted; ask first.
 
+- Persisting the live request list or session history (the owner asked for memory only).
+- Adding or removing feeds from the policy editor (feed files and the ledger are keyed by feed id).
 - Per-user accounts or role management inside the local edition (it has one administrator plus SAML operators by design).
 - Restricting SAML sign-in by group or attribute inside the console (assignment at the identity provider does this).
 - A password on the local feed listener (firewalls can use one, but it was not asked for).
