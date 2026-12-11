@@ -37,8 +37,8 @@ from . import core
 
 log = logging.getLogger("edl")
 
-FOLDER, CONFIG = "sources", "sources.json"
-IMPORT_DIR, ASN_DIR, CACHE_DIR = "imported", "asn", "cache"
+FOLDER, CONFIG = core.SOURCE_DIRS["config"], core.SOURCE_CONFIG
+IMPORT_DIR, ASN_DIR = core.SOURCE_DIRS["import"], core.SOURCE_DIRS["asn"]
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 ASN_FILE_RE = re.compile(r"as\d+")
 TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
@@ -512,8 +512,7 @@ def read_registry(path, wanted):
 
 
 def _cache_path(url):
-    folder = core.data_dir() / CACHE_DIR
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = core.cache_dir()
     tail = re.sub(r"[^a-z0-9.-]", "_", urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1].lower())[:60] or "registry"
     return folder / f"{hashlib.sha1(url.encode()).hexdigest()[:8]}-{tail}"
 

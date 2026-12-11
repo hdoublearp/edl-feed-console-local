@@ -22,10 +22,13 @@ import ipaddress
 import json
 import logging
 import os
+import platform
 import secrets
+import sys
+import time
 import urllib.parse
 
-from . import auth, core, saml, sources
+from . import auth, core, live, metrics, policy_edit, saml, sources
 
 log = logging.getLogger("edl")
 
@@ -52,6 +55,7 @@ SECURITY_HEADERS = {
     "Cache-Control": "no-store",
 }
 AUDIT_PREFIX = "audit/"
+MAX_POLICY_BODY = 400_000
 LOG_LIMIT = 50
 
 
@@ -273,8 +277,8 @@ def feed_files(policy):
     return out
 
 
-def json_body(body):
-    if len(body) > core.MAX_BODY:
+def json_body(body, limit=core.MAX_BODY):
+    if len(body) > limit:
         raise HttpError(413, "rejected", "Request body is too large.")
     try:
         data = json.loads(body.decode("utf-8"))
@@ -388,7 +392,127 @@ def auth_routes(method, path, headers, body, client, cfg, token, session):
     raise HttpError(404, "not_found", "Not found.")
 
 
+# --------------------------------------------------------------------------- overview
+
+_cache = {}
+
+
+def cached(key, seconds, fn):
+    """Several open overview pages should not each make the server recount everything."""
+    hit = _cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < seconds:
+        return hit[1]
+    value = fn()
+    _cache[key] = (now, value)
+    return value
+
+
+def data_size():
+    total = files = 0
+    for p in core.data_dir().rglob("*"):
+        try:
+            if p.is_file():
+                total, files = total + p.stat().st_size, files + 1
+        except OSError:
+            continue
+    return {"bytes": total, "files": files}
+
+
+def peak_memory():
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak if sys.platform == "darwin" else peak * 1024      # macOS reports bytes, Linux kilobytes
+    except Exception:
+        return None
+
+
+def sessions_view(mode, snap):
+    """Who is using the console right now. Held in memory only."""
+    if mode == "local":
+        people = auth.sessions()
+        return {"count": len(people), "what": "signed in", "list": people}
+    return {"count": snap["console_clients"], "what": "active in the last 5 minutes",
+            "list": [{"user": u["user"], "method": "none", "last_seen": u["last_seen"]} for u in snap["users"]]}
+
+
+def live_view(mode, since):
+    snap = live.snapshot(since)
+    return {**snap, "sessions": sessions_view(mode, snap)}
+
+
+def server_view(mode, policy):
+    return {"edition": "local", "started": live.started, "uptime": int(time.time() - live.started),
+            "python": platform.python_version(), "platform": platform.system(),
+            "policy_version": policy.data.get("version"), "policy_updated_at": policy.data.get("updated_at"),
+            "policy_updated_by": policy.data.get("updated_by"),
+            "auth": {None: "not set up", "none": "off", "local": "on"}.get(mode, str(mode)),
+            "saml": bool((auth.load().get("saml") or {}).get("enabled")) and saml.available(),
+            "console": os.environ.get("EDL_CONSOLE_ADDR", ""), "feeds": os.environ.get("EDL_FEEDS_ADDR", ""),
+            "data_dir": str(core.data_dir()), "data": cached("data_size", 60, data_size), "peak_memory": peak_memory(),
+            "prune_seconds": int(os.environ.get("EDL_PRUNE_SECONDS") or 60),
+            # The feed listener is part of this server, so fetches by firewalls are counted and shown.
+            "fetch_stats": bool(os.environ.get("EDL_FEEDS_ADDR")), "feed_link": "/feeds/",
+            "live_note": "Requests to the console and to the feed listener, newest first, with the address they came "
+                         "from. The last 250 are kept in memory and are gone when the server restarts."}
+
+
+def overview(store, policy, mode):
+    stats = cached("overview", 3, lambda: metrics.overview(store, policy))
+    return {**stats, "server": server_view(mode, policy), "live": live_view(mode, 0)}
+
+
+# --------------------------------------------------------------------------- policy editor
+
+def can_edit_policy(principal):
+    """The local administrator, or the single operator when sign-in is off. People who
+    come in through single sign-on can use the feeds but not change the rules."""
+    return principal.role == "admin"
+
+
+def policy_view(store, policy, principal, params):
+    wanted = (params.get("version") or [None])[0]
+    if wanted is not None:
+        old = policy_edit.version(store, int(wanted)) if wanted.isdigit() else None
+        if old is None:
+            raise HttpError(404, "not_found", "That version is not kept.")
+        return {"policy": old}
+    return {"policy": policy.data, "can_edit": can_edit_policy(principal), "history": policy_edit.history(store)}
+
+
+def save_policy(store, policy, principal, data):
+    now = dt.datetime.now(dt.timezone.utc)
+    rid = new_request_id(now)
+    if not can_edit_policy(principal):
+        audit(store, rid, now, principal, "policy-save", None, "denied", "Only the local administrator can change the policy.")
+        raise HttpError(403, "denied", "Only the local administrator can change the policy.")
+    try:
+        new = policy_edit.save(store, data.get("policy"), data.get("base_version"), principal.user)
+    except policy_edit.PolicyError as e:
+        audit(store, rid, now, principal, "policy-save", None, "rejected", str(e))
+        raise HttpError(422, "rejected", str(e))
+    except Exception as e:
+        log.exception("Request %s failed", rid)
+        audit(store, rid, now, principal, "policy-save", None, "failed", storage_hint(e))
+        raise HttpError(502, "failed", "The policy may not have been saved: " + storage_hint(e))
+    summary = policy_edit.summary(policy.data, new)
+    audit(store, rid, now, principal, "policy-save", None, "applied", summary=summary)
+    _cache.pop("overview", None)
+    return {"ok": True, "id": rid, "policy": new, "can_edit": True, "history": policy_edit.history(store)}
+
+
 def handle(method, path, headers, body=b"", client="127.0.0.1"):
+    """Answer one request, and note it for the overview's live view."""
+    began = time.time()
+    path, _, query = path.partition("?")
+    seen = {}
+    status, out_headers, out = _handle(method, path, headers, body, client, urllib.parse.parse_qs(query), seen)
+    live.record("console", client, method, "/" + path.lstrip("/"), status, (time.time() - began) * 1000, seen.get("user", ""))
+    return status, out_headers, out
+
+
+def _handle(method, path, headers, body, client, params, seen):
     headers = {k.lower(): v for k, v in headers.items()}
     path = "/" + path.lstrip("/")
     try:
@@ -411,12 +535,13 @@ def handle(method, path, headers, body=b"", client="127.0.0.1"):
                 raise HttpError(401, "setup_required", "The console has not been set up yet. Open it in a browser on this machine.")
             raise HttpError(401, "unauthenticated", "Sign in to use the console.")
         principal = Principal(session["user"], session["name"], session["role"], session["method"]) if session else operator()
+        seen["user"] = principal.user
         policy = core.Policy.load()
         if method == "GET" and path in STATIC:
             name, ctype = STATIC[path]
             return respond(200, (WEB_ROOT / name).read_bytes(), ctype)
         if method == "GET" and path == "/policy.json":
-            return respond(200, core.POLICY_PATH.read_bytes())
+            return respond(200, policy.data)
         if method == "GET" and path.startswith("/feeds/"):
             location = feed_files(policy).get(path[len("/feeds/"):])
             if not location:
@@ -425,7 +550,7 @@ def handle(method, path, headers, body=b"", client="127.0.0.1"):
             return respond(200, (text or "").encode("utf-8"), "text/plain; charset=utf-8")
         if method == "GET" and path == "/api/me":
             return respond(200, {"user": principal.user, "name": principal.display, "role": principal.role,
-                                 "can": permissions(policy),
+                                 "can": {**permissions(policy), "policy": can_edit_policy(principal)},
                                  "auth": {"mode": mode, "method": principal.method, "local_client": is_local(client)}})
         if not path.startswith("/api/"):
             raise HttpError(404, "not_found", "Not found.")
@@ -439,6 +564,21 @@ def handle(method, path, headers, body=b"", client="127.0.0.1"):
             except Exception as e:
                 log.exception("Read failed")
                 raise HttpError(502, "failed", "Could not read the data directory: " + storage_hint(e))
+        if method == "GET" and path == "/api/live":
+            since = (params.get("since") or ["0"])[0]
+            return respond(200, live_view(mode, int(since) if since.isdigit() else 0))
+        if method == "GET" and path == "/api/overview":
+            try:
+                return respond(200, overview(core.get_store(), policy, mode))
+            except Exception as e:
+                log.exception("Overview failed")
+                raise HttpError(502, "failed", "Could not read the data directory: " + storage_hint(e))
+        if method == "GET" and path == "/api/policy":
+            return respond(200, policy_view(core.get_store(), policy, principal, params))
+        if method == "POST" and path == "/api/policy":
+            if not same_origin(headers):
+                raise HttpError(403, "denied", "Requests must be sent by the console page.")
+            return respond(200, save_policy(core.get_store(), policy, principal, json_body(body, MAX_POLICY_BODY)))
         if method == "GET" and path == "/api/sources":
             return respond(200, sources_view(core.get_store()))
         if method == "POST" and path == "/api/sources":

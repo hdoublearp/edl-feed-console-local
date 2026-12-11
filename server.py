@@ -14,13 +14,14 @@ import os
 import ssl
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from edl import api, auth, core, saml, sources  # noqa: E402
+from edl import api, auth, core, live, metrics, saml, sources  # noqa: E402
 
 log = logging.getLogger("edl")
 
@@ -34,11 +35,12 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = -1
         path = self.path.split("?", 1)[0]
-        if length < 0 or length > (saml.MAX_RESPONSE + 4096 if path == "/saml/acs" else core.MAX_BODY):
+        limit = {"/saml/acs": saml.MAX_RESPONSE + 4096, "/api/policy": api.MAX_POLICY_BODY}.get(path, core.MAX_BODY)
+        if length < 0 or length > limit:
             status, headers, body = api.respond(413, {"ok": False, "code": "rejected", "message": "Request body is too large."})
             self.close_connection = True
         else:
-            status, headers, body = api.handle(self.command, path, dict(self.headers),
+            status, headers, body = api.handle(self.command, self.path, dict(self.headers),
                                                self.rfile.read(length) if length else b"", self.client_address[0])
         self.send_response(status)
         for k, v in headers.items():
@@ -59,8 +61,10 @@ class FeedHandler(BaseHTTPRequestHandler):
     server_version = "EDLFeeds"
 
     def _serve(self):
+        began = time.time()
         path = self.path.split("?", 1)[0]
         name = path[len("/feeds/"):] if path.startswith("/feeds/") else path[1:]
+        served = None
         try:
             files = api.feed_files(core.Policy.load())
             if name == "":
@@ -68,6 +72,7 @@ class FeedHandler(BaseHTTPRequestHandler):
             elif name in files:
                 # A feed that has not been used yet has no file; the firewall gets an empty list.
                 status, text = 200, core.get_store().read(*files[name])[0] or ""
+                served = name
             else:
                 status, text = 404, "Not found.\n"
         except Exception:
@@ -82,6 +87,7 @@ class FeedHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+        live.record("feeds", self.client_address[0], self.command, path, status, (time.time() - began) * 1000, feed=served)
 
     do_GET = do_HEAD = _serve
 
@@ -111,6 +117,10 @@ def prune_forever(stop, seconds):
             api.run_prune()
         except Exception:
             log.exception("Removing expired entries failed; will try again.")
+        try:   # every 15 minutes this stores each feed's entry count for the overview's trend
+            metrics.sample(core.get_store(), core.Policy.load())
+        except Exception:
+            log.exception("Storing feed metrics failed; will try again.")
         if stop.wait(seconds):
             return
 
@@ -184,6 +194,13 @@ def main():
         os.environ["EDL_FEEDS_SCHEME"] = "https" if args.feeds_cert else "http"
     else:
         os.environ.pop("EDL_FEEDS_PORT", None)
+
+    os.environ["EDL_PRUNE_SECONDS"] = str(max(5, args.prune_seconds))
+    os.environ["EDL_CONSOLE_ADDR"] = f"{'https' if args.cert else 'http'}://{args.host}:{args.port}"
+    if args.feeds_port:
+        os.environ["EDL_FEEDS_ADDR"] = f"{'https' if args.feeds_cert else 'http'}://{args.feeds_host}:{args.feeds_port}"
+    else:
+        os.environ.pop("EDL_FEEDS_ADDR", None)
 
     policy = core.Policy.load()
     create_feed_files(policy)

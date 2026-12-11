@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as d:
     status, out = call("GET", "/api/me")
     me = json.loads(out)
     check("me reports the operator and what the console offers", status == 200 and me["user"] == "alice"
-          and me["can"] == {"view": True, "purge": True, "temp": True, "perm": True, "isolation": True}
+          and me["can"] == {"view": True, "purge": True, "temp": True, "perm": True, "isolation": True, "policy": True}
           and me["auth"]["mode"] == "none")
     check("page is served", call("GET", "/")[0] == 200 and b"EDL" in call("GET", "/")[1])
     check("policy is served", json.loads(call("GET", "/policy.json")[1])["feeds"][0]["id"] == "temp")

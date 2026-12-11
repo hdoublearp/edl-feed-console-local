@@ -10,13 +10,24 @@ import datetime as dt
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import threading
 from pathlib import Path
 
+log = logging.getLogger("edl")
+
 APP_ROOT = Path(__file__).resolve().parents[1]
 POLICY_PATH = APP_ROOT / "policy.json"
+# The policy saved from the console's policy editor lives in the data directory and
+# replaces the shipped policy.json once it exists (edl/policy_edit.py).
+POLICY_DIR, POLICY_FILE, POLICY_HISTORY = "policy", "policy.json", "history/"
+# Where the feed aggregator and the ASN feeds keep their files (edl/sources.py), and
+# the stored feed metrics (edl/metrics.py).
+SOURCE_DIRS = {"import": "imported", "asn": "asn", "config": "sources"}
+SOURCE_CONFIG = "sources.json"
+METRICS_DIR, METRICS_FILE = "metrics", "feeds.json"
 MAX_BODY = 60_000
 MAX_EDIT_OPS = 300
 V4_RE = re.compile(r"(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}")
@@ -36,6 +47,13 @@ class Policy:
 
     @classmethod
     def load(cls):
+        """The policy saved from the console if there is one, else the shipped file."""
+        try:
+            text = get_store().read(POLICY_DIR, POLICY_FILE)[0]
+            if text:
+                return cls(json.loads(text))
+        except Exception:
+            log.exception("The saved policy could not be read; using the shipped policy.json.")
         return cls(json.loads(POLICY_PATH.read_text()))
 
     def validate(self, raw, feed_id=None):
@@ -155,6 +173,13 @@ class FileStore:
             tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, p)
 
+    def modified(self, folder, name):
+        """When the file last changed (ISO, UTC), or None if it does not exist."""
+        p = self._path(folder, name)
+        if not p.is_file():
+            return None
+        return dt.datetime.fromtimestamp(p.stat().st_mtime, dt.timezone.utc).replace(microsecond=0).isoformat()
+
     def delete(self, folder, name):
         p = self._path(folder, name)
         with self._lock:
@@ -171,6 +196,13 @@ class FileStore:
 
 def data_dir():
     return Path(os.environ.get("EDL_DATA_DIR") or APP_ROOT / "data")
+
+
+def cache_dir():
+    """Scratch space for downloads that can be fetched again."""
+    p = data_dir() / "cache"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
 
 
 def get_store():

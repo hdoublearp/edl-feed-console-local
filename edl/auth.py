@@ -396,6 +396,14 @@ def session_from(cookie_header):
     return None, None
 
 
+def sessions():
+    """Who is signed in right now, without the tokens. In memory only."""
+    now = time.time()
+    with _lock:
+        return [{"user": s["user"], "method": s["method"], "role": s["role"], "expires": int(s["expires"])}
+                for s in _sessions.values() if s["expires"] >= now]
+
+
 def end_session(token):
     with _lock:
         _sessions.pop(token, None)
