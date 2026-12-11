@@ -68,15 +68,16 @@ These repositories are public and were prepared for sharing. They contain no rea
 
 | Path | Contents |
 |---|---|
-| `server.py` | The program. Console listener, read-only feed listener, expiry timer, command-line options. |
+| `server.py` | The program. Console listener, read-only feed listener, expiry timer, feed refresh timer, command-line options. |
 | `edl/core.py` | Validation, feed files (`FileStore`), ledger, expiry. |
 | `edl/api.py` | `handle(method, path, headers, body, client)`: host and origin checks, sign-in gating, routes, audit. |
+| `edl/sources.py` | Feed aggregator and BGP ASN feeds: settings file, fetching, registry parsing, screening, `run_due()`. |
 | `edl/auth.py` | Sign-in settings file, password hashing, TOTP, QR code generator, sessions, first-run setup. Standard library only. |
 | `edl/saml.py` | SAML 2.0 service provider. Needs the optional `signxml` package. |
 | `policy.json` | Never-block policy and feeds. |
 | `web/` | The page (`index.html`, `app.js`), the sign-in page (`login.html`, `auth.js`), shared `app.css`, `theme.js`, `validate.js`. |
 | `requirements-saml.txt` | The one optional dependency. |
-| `tests/` | `test_edl.py`, `test_auth.py`, `test_validate.js`, `vectors.json`. |
+| `tests/` | `test_edl.py`, `test_auth.py`, `test_sources.py`, `test_validate.js`, `vectors.json`. |
 
 ### Hard constraints
 
@@ -88,13 +89,33 @@ These repositories are public and were prepared for sharing. They contain no rea
 | Listener | Default | Purpose |
 |---|---|---|
 | Console | `127.0.0.1:8766` | The page and its API. Everything that can change something. Optional HTTPS with `--cert`/`--key`. |
-| EDL feeds | `0.0.0.0:8767` | Read-only. `GET /<feed file>` and `GET /` (list). Serves only files named by `policy.json`; an unused feed is served as an empty list. Optional HTTPS with `--feeds-cert`/`--feeds-key`; `--feeds-port 0` turns it off. |
+| EDL feeds | `0.0.0.0:8767` | Read-only. `GET /<feed file>` and `GET /` (list). Serves only files named by `policy.json`, imported feeds and ASN feeds; an unused feed is served as an empty list. Optional HTTPS with `--feeds-cert`/`--feeds-key`; `--feeds-port 0` turns it off. |
 
 The feed listener exists so a firewall can fetch the EDLs without being able to reach the console. Never add a write path, the ledger, or the API to it.
 
 ### Storage
 
-Everything is under the data folder (`./data`, or `--data`, or `EDL_DATA_DIR`): `feeds/*.txt`, `ledger/edl-ledger.json`, `ledger/audit/<year>/<month>/<id>.json`, `auth/auth.json`. `FileStore` writes atomically (temp file named with the process ID, then `os.replace`) under a lock, and a write fails with `Conflict` if the file changed since it was read. Feed file names: `temporary.txt`, `permanent.txt`, otherwise `<feed><target>.txt`; `EDL_FILE_<FEED>[_<TARGET>]` overrides. Feeds without targets are created empty at start. Expiry runs at start and every 60 seconds (`--prune-seconds`).
+Everything is under the data folder (`./data`, or `--data`, or `EDL_DATA_DIR`): `feeds/*.txt`, `ledger/edl-ledger.json`, `ledger/audit/<year>/<month>/<id>.json`, `auth/auth.json`, and for the aggregator and ASN feeds `imported/*.txt`, `asn/as<number>.txt`, `sources/sources.json`, `cache/`. `FileStore` writes atomically (temp file named with the process ID, then `os.replace`) under a lock, and a write fails with `Conflict` if the file changed since it was read. Feed file names: `temporary.txt`, `permanent.txt`, otherwise `<feed><target>.txt`; `EDL_FILE_<FEED>[_<TARGET>]` overrides. Feeds without targets are created empty at start. Expiry runs at start and every 60 seconds (`--prune-seconds`).
+
+### Feed aggregator and BGP ASN feeds (`edl/sources.py`)
+
+Two kinds of feed the server keeps up to date by itself. Local edition only; the Pages and Azure editions do not have them.
+
+- **Imported feeds** (button **Feed aggregator**, violet): `{name, url, interval minutes}`; fetched when `interval` has passed since `last_run`; written to `imported/<name>.txt`.
+- **ASN feeds** (button **BGP ASN**, lime): written to `asn/as<number>.txt`; rebuilt daily at `asn_time` (HH:MM, the server's local clock, default `00:00`), also when the server starts after missing that time, and for a newly added AS number.
+- Settings and last results are one file, `sources/sources.json`, changed only through `sources.change()` (read-modify-write with retry). Registry files are cached in `cache/`.
+- `api.feed_files()` merges these into the feed list, so the feed listener and the console's `/feeds/<file>` serve them. The console's own feed names win a clash; `add_import` refuses clashing names and anything shaped like `as<digits>`.
+
+How it runs:
+
+- **No fetching on a request thread.** `POST /api/sources` (actions `import-add`, `import-remove`, `import-refresh`, `asn-add`, `asn-remove`, `asn-refresh`, `asn-time`) only edits `sources.json`, audits the change, and sets `sources.wake`. The `refresh_forever` thread in `server.py` calls `sources.run_due()` every 20 seconds or when woken. `_run_lock` keeps passes from overlapping. The page polls `GET /api/sources` every 4 seconds while a dialog is open; `busy` in the listing drives the "Updating" pill.
+- **ASN data source:** the five regional registries' `delegated-extended` files. `read_registry()` makes two passes: AS records give `(registry, opaque ID)` pairs, then every `allocated`/`assigned` IPv4/IPv6 record with one of those pairs is collected. Details that matter: an AS record can cover a range (`start|count`); an IPv4 record is a start address and a count that is not always one CIDR (`summarize_address_range`); opaque IDs are only unique within one registry. The owner asked for registry data ("ARIN/IANA feed file"), not routing data; the page and README say plainly what that leaves out. Do not swap in a BGP source unprompted.
+- **Mirrors:** each entry in `REGISTRIES` is the registry's own address followed by copies other registries mirror, tried in order. This exists because `ftp.ripe.net` refused connections from the development machine. A failed download falls back to the cached copy; with no copy, that registry's ASN feeds keep their contents and record the error. An AS number no registry lists gets an empty feed and a reason.
+- **Screening (`screen()`):** these feeds are checked against the never-block list and the IPv6 switch only. `min_prefix` deliberately does not apply (registry blocks and published lists are wider than /24). Each source has a `screen` flag, on by default, that the user can turn off. Do not route these entries through `Policy.validate()`.
+- **A failed or unusable import keeps the last good file.** Lines present but none parseable is treated as failure (probably an error page); a list with only comments is a valid empty update.
+- **Fetch restrictions (`check_destination`)**: http/https only, no credentials in the address, and no loopback, link-local, unspecified or multicast destination, checked again on every redirect. Private networks are allowed on purpose. `--allow-local-sources` (`EDL_SOURCES_ALLOW_LOCAL=1`) lifts it. The check resolves the name before `urllib` does, so a DNS answer that changes between the two is not caught; accepted for a local tool.
+- **Colors:** `--agg` (violet) and `--asn` (lime) in `app.css`, with light-theme values. `.dialog--agg` and `.dialog--asn` redefine `--primary` and friends, so every control inside takes the feature's color. Keep new features on their own accent the same way.
+- Tests replace `sources.http_get`; nothing in `tests/test_sources.py` touches the network.
 
 ### Sign-in
 
@@ -138,14 +159,19 @@ python3 tests/test_auth.py
 ```
 
 ```bash
+python3 tests/test_sources.py
+```
+
+```bash
 node tests/test_validate.js
 ```
 
-`test_edl.py` skips sign-in (`auth.setup_skip()`) and prints one expected traceback. `test_auth.py` covers setup, hashing, TOTP against the RFC vectors, lockout, sessions and, when `signxml` is importable, SAML against a test identity provider it builds with a throwaway key. To run the SAML part, use an environment with `pip install -r requirements-saml.txt`. Its log lines about refused sign-ins are expected.
+`test_edl.py` skips sign-in (`auth.setup_skip()`) and prints one expected traceback. `test_auth.py` covers setup, hashing, TOTP against the RFC vectors, lockout, sessions and, when `signxml` is importable, SAML against a test identity provider it builds with a throwaway key. To run the SAML part, use an environment with `pip install -r requirements-saml.txt`. Its log lines about refused sign-ins are expected. `test_sources.py` covers the aggregator and ASN feeds with a fake fetcher and two small registry files; its log lines about failed fetches are expected.
 
 ### What has and has not been verified
 
 - Verified: all three test suites, with and without `signxml`; QR codes of every supported size decoded by an independent reader; in a browser: first-open choice, administrator creation and enrolment, sign-in, wrong-password refusal, saving SAML settings, sign-out, the single sign-on button, adding indicators, the viewer, expiry, and the feed listener over HTTP and HTTPS.
+- Verified for the aggregator and ASN feeds: `test_sources.py`; in a browser, importing a list from a local test server, following three AS numbers built from the real registry files (ARIN directly, RIPE NCC through a mirror), setting the daily time, rebuild, removal, the request log entries, both themes, and the files on the feed listener. Not verified: the daily rebuild firing at its set time on a long-running server (the due-time logic is unit-tested), and the aggregator against a large public list.
 - Not verified: SAML against a real identity provider (Entra ID, Okta, Google); the full single sign-on round trip in a browser; the console's own HTTPS option (`--cert`/`--key`); behaviour when the identity provider's certificate has expired; a real firewall fetching the feeds.
 - Known limitation: TLS handshakes happen on the accepting thread of Python's `ThreadingHTTPServer`, so one stalled client can delay others. Acceptable for a local tool; put a real web server in front for anything more.
 

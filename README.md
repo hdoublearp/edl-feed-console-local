@@ -88,10 +88,55 @@ The never-block list (RFC 1918, RFC 6598, the organization's own ranges, public 
 
 `policy.json` ships with two example organization ranges, `198.51.100.0/24` and `203.0.113.0/24`. Replace them with your own under `protected`, and in the Isolation feed's `exempt` list.
 
+## Feed aggregator and BGP ASN feeds
+
+Besides the feeds people add to, the console can keep two more kinds of feed up to date by itself. Both are opened from the header, next to **IOC viewer**, and both are served by the feed listener like every other EDL.
+
+### Feed aggregator
+
+Imports a list published somewhere else, such as a threat-intelligence block list, and serves the console's copy of it. The firewall only ever talks to this machine, and keeps getting the last good copy if the source is down.
+
+1. Select **Feed aggregator**.
+2. Enter a name (lower-case letters, digits and hyphens). It becomes the file name: `my-feed` is served as `my-feed.txt`.
+3. Enter the address of the list (`http://` or `https://`) and choose how often to fetch it, from every 5 minutes to every 7 days.
+4. Select **Import**. The first fetch starts straight away.
+
+From each line the console keeps the first thing that is an IP address, a CIDR range or an `a-b` range, and ignores the rest of the line and `#`, `;` and `//` comments. Duplicates are dropped. The table shows how many entries each feed has, how many lines were left out and why (hover over the number), when it was last fetched, and the error if the last fetch failed. **↻** fetches now, **⧉** copies the address the firewall should fetch, **✕** stops importing and deletes the file.
+
+If a fetch fails, or the answer contains nothing that looks like an address (a sign-in page, for example), the previous list stays in place and the fetch is tried again at the next interval.
+
+### BGP ASN
+
+Builds a feed of the address blocks registered to the organization that holds an AS number, and rebuilds it every day.
+
+1. Select **BGP ASN**.
+2. Enter the AS number (`AS64500` or `64500`), optionally a note, and select **Follow**.
+3. The feed is served as `as64500.txt`. It is empty until the first build finishes, which takes a minute or two the first time because the registry files have to be downloaded.
+
+The daily rebuild runs at midnight by the clock of the machine the console runs on. Change the time next to **Rebuild daily at** and select **Set time**. **Rebuild all now** downloads the registry files again and rebuilds every ASN feed. If the server was not running at the set time, it rebuilds when it next starts.
+
+The data comes from the `delegated-extended` statistics files the five regional internet registries (ARIN, RIPE NCC, APNIC, LACNIC and AFRINIC) publish every day. Each record in them carries an ID for the organization that holds it; an ASN feed is every IPv4 and IPv6 block with the same ID as the AS number. About 45 MB is downloaded per rebuild and kept in `data/cache/`. If a registry's own server cannot be reached, the copy another registry mirrors is used; if none can, the feeds for that registry's AS numbers keep their previous contents and show the error.
+
+> [!NOTE]
+> This is registration data, not the routing table. A feed does not include blocks the organization holds under a different registry account, or blocks it announces that are registered to someone else, and it does include blocks the organization holds but does not announce from that AS number.
+
+### The never-block policy
+
+Both dialogs have a tick box, on by default: **Leave out anything that touches the never-block policy**. With it on, any entry that overlaps a protected range in `policy.json` is left out of the feed and counted under **Left out**. IPv6 entries are left out if `allow_ipv6` is off.
+
+The limit on how wide a range may be (`min_prefix`) does not apply to these feeds, because published lists and registry blocks are routinely wider than /24. Untick the box only for a feed you will not use to block, such as a feed of your own organization's AS number.
+
+### Where the fetcher will not go
+
+The aggregator refuses addresses on the machine it runs on (`localhost`, `127.0.0.1`) and link-local addresses (`169.254.0.0/16`, where cloud metadata services are), including after a redirect, so it cannot be used to read services only this machine can reach. Addresses on private networks are allowed. Start the server with `--allow-local-sources` to lift the restriction. Addresses with a user name or password in them are not accepted.
+
+Every import, removal and change of time is recorded in the request log. Automatic fetches are written to the server's output, not the log.
+
 ## Using the console
 
 - **Add indicators:** choose the feed and block duration, enter the indicators and a reason, select **Review & submit**, then **Submit**. Accepted entries are appended to the end of the feed file.
 - **IOC viewer:** a table for each feed with indicator, reason, expiry, who added it, when, and the originating request. It can be filtered and downloaded as CSV. It is editable: change a reason, remove a row or add a row, then select **Save**. Added rows go through the same validation as the request form. Isolation entries are added from the request form, where the direction is chosen.
+- **Feed aggregator** and **BGP ASN:** feeds the console keeps up to date by itself. See [Feed aggregator and BGP ASN feeds](#feed-aggregator-and-bgp-asn-feeds).
 - **Purge stale:** removes entries that have already expired, immediately.
 - **Request log:** the latest 50 requests, including refused ones.
 - **Theme:** the console follows the system light or dark setting; the button at the right of the header switches it.
@@ -103,6 +148,10 @@ All of it is under the data folder (`./data` unless you pass `--data`):
 | Path | Contents |
 |---|---|
 | `feeds/*.txt` | The feed files. |
+| `imported/*.txt` | Feeds the aggregator imports. |
+| `asn/as<number>.txt` | BGP ASN feeds. |
+| `sources/sources.json` | The imported feeds and AS numbers, with the result of their last update. |
+| `cache/` | The registry files ASN feeds are built from. Safe to delete. |
 | `ledger/edl-ledger.json` | Every entry with who added it, when, the reason, its expiry and, for Isolation, its directions. |
 | `ledger/audit/<year>/<month>/<request id>.json` | One record per request, including refused and failed ones. |
 | `auth/auth.json` | Sign-in settings, if you set sign-in up. See [What is stored](#what-is-stored). |
@@ -132,6 +181,8 @@ python3 server.py --port 9000 --feeds-port 9001 --data ~/edl-data --user alice
 | `--feeds-cert`, `--feeds-key` | none | Certificate and private key (PEM) to serve the EDLs over HTTPS. |
 | `--host` | `127.0.0.1` | Address the console listens on. See the security notes before changing it. |
 | `--cert`, `--key` | none | Certificate and private key (PEM) to serve the console over HTTPS. |
+| `--allow-local-sources` | off | Let the feed aggregator fetch from this machine and link-local addresses. |
+| `--asn-registry` | The five registries | Address of a registry statistics file to build ASN feeds from, instead of the built-in ones. Repeatable. `URL\|MIRROR` tries the mirror when the first address fails. |
 | `--reset-auth` | | Remove the administrator and single sign-on settings, then exit. |
 | `--allow-host` | none | An extra host name the console may be opened as (repeatable). |
 | `--verbose` | off | Log every HTTP request. |
@@ -147,7 +198,7 @@ The server has two listeners:
 | Console | `127.0.0.1:8766` | This machine only | Everything: view, add, edit, purge. |
 | EDL feeds | `0.0.0.0:8767` | The network | Read the feed files. Nothing else. |
 
-The feed listener answers `GET /<file name>` with the feed as plain text, one entry per line, and `GET /` with the list of feed files. It serves only the feeds named in `policy.json`: not the ledger, the audit log, the console or its API, and it accepts no changes. A feed that has not been used yet is served as an empty list.
+The feed listener answers `GET /<file name>` with the feed as plain text, one entry per line, and `GET /` with the list of feed files. It serves only the feeds named in `policy.json`, the imported feeds and the ASN feeds: not the ledger, the audit log, the console or its API, and it accepts no changes. A feed that has not been used yet is served as an empty list.
 
 On the firewall, create an External Dynamic List of type **IP List** for each feed, with the source set to its URL:
 
@@ -188,15 +239,16 @@ Each feed has an `id`, a `label`, whether it expires (`ttl`), and optionally `ex
 
 | Path | Contents |
 |---|---|
-| `server.py` | The program: console server, feed listener and expiry timer. |
+| `server.py` | The program: console server, feed listener, expiry timer and feed refresh timer. |
 | `edl/core.py` | Validation, feed files, ledger, expiry. |
 | `edl/api.py` | Routes, request checks, audit log. |
+| `edl/sources.py` | Feed aggregator and BGP ASN feeds: fetching, screening, the daily rebuild. |
 | `edl/auth.py` | Administrator, password hashing, one-time codes, QR code, sessions. |
 | `edl/saml.py` | SAML single sign-on (needs `signxml`). |
 | `requirements-saml.txt` | The optional package for SAML. |
 | `policy.json` | Feeds and the never-block list. |
 | `web/` | The page. |
-| `tests/` | Validator vectors, an end-to-end test of the API against a temporary folder, and sign-in tests including SAML against a test identity provider. |
+| `tests/` | Validator vectors, an end-to-end test of the API against a temporary folder, sign-in tests including SAML against a test identity provider, and tests of the aggregator and ASN feeds that fetch nothing from the network. |
 
 ## Tests
 
@@ -209,10 +261,14 @@ python3 tests/test_auth.py
 ```
 
 ```bash
+python3 tests/test_sources.py
+```
+
+```bash
 node tests/test_validate.js
 ```
 
-The first prints one expected error traceback, from the check that a missing feed file is not created, and ends with `py: all passed`. The second logs the refused sign-ins it provokes and ends with `auth: all passed`; its SAML checks run only when `signxml` is installed.
+The first prints one expected error traceback, from the check that a missing feed file is not created, and ends with `py: all passed`. The second logs the refused sign-ins it provokes and ends with `auth: all passed`; its SAML checks run only when `signxml` is installed. The third logs the failed fetches it provokes and ends with `sources: all passed`.
 
 ## License
 

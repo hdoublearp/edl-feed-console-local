@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from edl import api, auth, core, saml  # noqa: E402
+from edl import api, auth, core, saml, sources  # noqa: E402
 
 log = logging.getLogger("edl")
 
@@ -115,6 +115,18 @@ def prune_forever(stop, seconds):
             return
 
 
+def refresh_forever(stop, seconds):
+    """Fetch imported feeds when their interval has passed and rebuild the ASN feeds
+    once a day. The console wakes this early when someone adds or refreshes a source."""
+    while not stop.is_set():
+        try:
+            sources.run_due()
+        except Exception:
+            log.exception("Refreshing imported and ASN feeds failed; will try again.")
+        sources.wake.wait(seconds)
+        sources.wake.clear()
+
+
 def main():
     ap = argparse.ArgumentParser(description="EDL Feed Console, local edition.")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1, this machine only)")
@@ -138,6 +150,11 @@ def main():
                     help="extra host name the console may be opened as, e.g. edl.example.internal (repeatable)")
     ap.add_argument("--prune-seconds", type=int, default=60,
                     help="how often expired entries are removed (default: 60)")
+    ap.add_argument("--allow-local-sources", action="store_true",
+                    help="let the feed aggregator fetch from this machine and link-local addresses (refused by default)")
+    ap.add_argument("--asn-registry", action="append", default=[], metavar="URL",
+                    help="registry statistics file to build ASN feeds from, instead of the five regional "
+                         "registries' own (repeatable; URL|MIRROR tries the mirror when the first fails)")
     ap.add_argument("--verbose", action="store_true", help="log every HTTP request")
     args = ap.parse_args()
 
@@ -157,6 +174,16 @@ def main():
         names.add(f"[{args.host}]" if ":" in args.host else args.host.lower())
     os.environ["EDL_ALLOWED_HOSTS"] = ",".join(sorted({f"{n}:{args.port}" for n in names}
                                                       | ({n for n in names} if args.port == 80 else set())))
+
+    if args.allow_local_sources:
+        os.environ["EDL_SOURCES_ALLOW_LOCAL"] = "1"
+    if args.asn_registry:
+        os.environ["EDL_ASN_REGISTRIES"] = ",".join(args.asn_registry)
+    if args.feeds_port:
+        os.environ["EDL_FEEDS_PORT"] = str(args.feeds_port)
+        os.environ["EDL_FEEDS_SCHEME"] = "https" if args.feeds_cert else "http"
+    else:
+        os.environ.pop("EDL_FEEDS_PORT", None)
 
     policy = core.Policy.load()
     create_feed_files(policy)
@@ -178,6 +205,7 @@ def main():
         threading.Thread(target=feeds.serve_forever, daemon=True).start()
     stop = threading.Event()
     threading.Thread(target=prune_forever, args=(stop, max(5, args.prune_seconds)), daemon=True).start()
+    threading.Thread(target=refresh_forever, args=(stop, 20), daemon=True).start()
 
     mode = auth.load().get("mode")
     print(f"EDL Feed Console: {'https' if args.cert else 'http'}://localhost:{args.port}")

@@ -25,6 +25,14 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v14h18V5H3Zm6 12H5v-2h4v2Zm0-4H5v-2h4v2Zm0-4H5V7h4v2Zm10 8h-8v-2h8v2Zm0-4h-8v-2h8v2Zm0-4h-8V7h8v2Z"/></svg>
       IOC viewer
     </button>
+    <button class="btn btn--tonal btn--agg" id="aggBtn" type="button" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.2 15.6a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4ZM4 4.4v2.9c7 0 12.7 5.7 12.7 12.7h2.9C19.6 11.4 12.6 4.4 4 4.4Zm0 5.7V13c3.9 0 7 3.1 7 7h2.9c0-5.5-4.4-9.9-9.9-9.9Z"/></svg>
+      Feed aggregator
+    </button>
+    <button class="btn btn--tonal btn--asn" id="asnBtn" type="button" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5a2.5 2.5 0 1 0 5.0 0a2.5 2.5 0 1 0 -5.0 0ZM2.5 18a2.5 2.5 0 1 0 5.0 0a2.5 2.5 0 1 0 -5.0 0ZM16.5 18a2.5 2.5 0 1 0 5.0 0a2.5 2.5 0 1 0 -5.0 0ZM9.8 13a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0ZM11.2 7h1.6v4.5h-1.6ZM10.92 14.88 7.02 17.28 6.18 15.92 10.08 13.52ZM13.08 14.88 16.98 17.28 17.82 15.92 13.92 13.52Z"/></svg>
+      BGP ASN
+    </button>
     <button class="btn btn--outlined" id="purgeBtn" type="button" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 16h4v2h-4v-2Zm0-8h7v2h-7V8Zm0 4h6v2h-6v-2ZM3 18c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V8H3v10ZM14 5h-3l-1-1H6L5 5H2v2h12V5Z"/></svg>
       Purge stale
@@ -222,6 +230,92 @@
   <div class="actions">
     <button class="btn btn--text" id="ssoClose" type="button">Close</button>
     <button class="btn btn--filled" id="ssoSave" type="button">Save</button>
+  </div>
+</dialog>
+
+<dialog class="dialog dialog--wide dialog--agg" id="aggDialog" aria-labelledby="aggTitle">
+  <div class="viewer__head">
+    <h2 class="dialog__title" id="aggTitle"><span class="dialog__dot" aria-hidden="true"></span>Feed aggregator</h2>
+    <span class="muted" id="aggMeta"></span>
+  </div>
+  <p class="helper src__lead">Import a list published somewhere else. The console fetches it again at the interval you choose and serves its copy next to the other feed files, so the firewall only ever talks to this machine.</p>
+  <div class="src__form">
+    <label class="field field--text src__name">
+      <input id="aggName" type="text" placeholder=" " maxlength="40" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <span class="field__label">Name (becomes name.txt)</span>
+    </label>
+    <label class="field field--text src__url">
+      <input id="aggUrl" type="url" placeholder=" " maxlength="2000" autocomplete="off" spellcheck="false">
+      <span class="field__label">Address of the list (https://…)</span>
+    </label>
+    <label class="src__pick">
+      <span>Fetch every</span>
+      <select id="aggInterval">
+        <option value="5">5 minutes</option>
+        <option value="15">15 minutes</option>
+        <option value="30">30 minutes</option>
+        <option value="60" selected>1 hour</option>
+        <option value="360">6 hours</option>
+        <option value="720">12 hours</option>
+        <option value="1440">24 hours</option>
+        <option value="10080">7 days</option>
+      </select>
+    </label>
+    <button class="btn btn--filled" id="aggAdd" type="button">Import</button>
+  </div>
+  <label class="check check--opt src__screen"><input type="checkbox" id="aggScreen" checked><span class="check__box" aria-hidden="true"></span><span>Leave out anything that touches the never-block policy</span></label>
+  <p class="auth__error" id="aggError" role="alert" hidden></p>
+  <div class="sheet sheet--src">
+    <table>
+      <thead><tr><th>Feed file</th><th>Imported from</th><th>Every</th><th>Entries</th><th>Left out</th><th>Last fetched</th><th>Status</th><th></th></tr></thead>
+      <tbody id="aggBody"></tbody>
+    </table>
+    <div class="empty" id="aggEmpty" hidden><p>No imported feeds yet.</p></div>
+  </div>
+  <p class="helper" id="aggNote"></p>
+  <div class="actions">
+    <button class="btn btn--text" id="aggRefresh" type="button">Refresh view</button>
+    <button class="btn btn--filled" id="aggClose" type="button">Close</button>
+  </div>
+</dialog>
+
+<dialog class="dialog dialog--wide dialog--asn" id="asnDialog" aria-labelledby="asnTitle">
+  <div class="viewer__head">
+    <h2 class="dialog__title" id="asnTitle"><span class="dialog__dot" aria-hidden="true"></span>BGP ASN feeds</h2>
+    <span class="muted" id="asnMeta"></span>
+  </div>
+  <p class="helper src__lead">Follow an autonomous system. The console builds a feed of the address blocks registered to the organization that holds the AS number, from the statistics files the regional internet registries (ARIN, RIPE NCC, APNIC, LACNIC, AFRINIC) publish, and rebuilds it every day.</p>
+  <div class="src__form">
+    <label class="field field--text src__name">
+      <input id="asnNumber" type="text" placeholder=" " maxlength="14" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <span class="field__label">AS number (AS64500)</span>
+    </label>
+    <label class="field field--text src__url">
+      <input id="asnLabel" type="text" placeholder=" " maxlength="80" autocomplete="off">
+      <span class="field__label">Note (optional), such as who it belongs to</span>
+    </label>
+    <button class="btn btn--filled" id="asnAdd" type="button">Follow</button>
+    <label class="src__pick src__pick--time">
+      <span>Rebuild daily at</span>
+      <input id="asnTime" type="time" value="00:00" required>
+    </label>
+    <button class="btn btn--text" id="asnTimeSave" type="button">Set time</button>
+  </div>
+  <label class="check check--opt src__screen"><input type="checkbox" id="asnScreen" checked><span class="check__box" aria-hidden="true"></span><span>Leave out anything that touches the never-block policy</span></label>
+  <p class="auth__error" id="asnError" role="alert" hidden></p>
+  <div class="sheet sheet--src">
+    <table>
+      <thead><tr><th>Feed file</th><th>AS</th><th>Note</th><th>Registry</th><th>Blocks</th><th>Left out</th><th>Last built</th><th>Status</th><th></th></tr></thead>
+      <tbody id="asnBody"></tbody>
+    </table>
+    <div class="empty" id="asnEmpty" hidden><p>No AS numbers followed yet.</p></div>
+  </div>
+  <p class="helper" id="asnNote"></p>
+  <p class="helper">This is registration data, not the routing table: blocks the organization holds under a different registry account, or announces on someone else's behalf, are not included.</p>
+  <div class="actions">
+    <button class="btn btn--text" id="asnRebuild" type="button">Rebuild all now</button>
+    <button class="btn btn--text" id="asnRefresh" type="button">Refresh view</button>
+    <button class="btn btn--filled" id="asnClose" type="button">Close</button>
   </div>
 </dialog>
 

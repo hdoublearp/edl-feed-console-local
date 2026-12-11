@@ -368,6 +368,8 @@
     if (openSso && !$('ssoBtn').hidden) openSsoSettings();
     $('viewerBtn').disabled = !me.can.view;
     $('logBtn').disabled = !me.can.view;
+    $('aggBtn').disabled = !me.can.view;
+    $('asnBtn').disabled = !me.can.view;
     $('purgeBtn').disabled = !me.can.purge;
   }
 
@@ -511,6 +513,7 @@
         if (s.action === 'add') detail = (s.entries || []).length + ' entr' + ((s.entries || []).length === 1 ? 'y' : 'ies') +
           (s.listed_in ? ' · ' + s.listed_in.join(', ') : '') + (s.expires_at ? ' · until ' + fmtWhen(s.expires_at) : ' · permanent');
         else if (s.action === 'edit') detail = s.removed.length + ' removed · ' + s.added.length + ' added · ' + s.reasons_changed + ' reasons changed';
+        else if (/^(import|asn)-/.test(s.action || '')) detail = [s.file, s.url, s.interval ? 'every ' + fmtEvery(s.interval) : '', s.time].filter(Boolean).join(' · ');
         else detail = Object.values(s.removed || {}).reduce((n, v) => n + v.length, 0) + ' expired entries removed';
       }
       const tr = document.createElement('tr');
@@ -722,6 +725,163 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
+  /* ---------- Feed aggregator and BGP ASN ---------- */
+  // Both dialogs show the same thing: feeds the server keeps up to date by itself.
+  // The page only edits the list; the server fetches on its own timer.
+  const src = { data: null, poll: null };
+  const fmtEvery = (m) => (m % 1440 === 0 ? m / 1440 + (m === 1440 ? ' day' : ' days') : m % 60 === 0 ? m / 60 + (m === 60 ? ' hour' : ' hours') : m + ' min');
+  const SKIP_WORDS = { protected: 'on the never-block policy', ipv6_disabled: 'IPv6 (not enabled)', syntax: 'not an IP or CIDR', too_many: 'over the size limit' };
+
+  function feedUrl(file) {
+    const f = src.data && src.data.feeds;
+    return f ? f.scheme + '://' + location.hostname + ':' + f.port + '/' + file : location.origin + '/feeds/' + file;
+  }
+
+  function leftOutCell(skipped) {
+    const keys = Object.keys(skipped || {});
+    const td = el('td', 'n', String(keys.reduce((n, k) => n + skipped[k], 0)));
+    if (keys.length) td.title = keys.map((k) => skipped[k] + ' ' + (SKIP_WORDS[k] || k)).join('\n');
+    return td;
+  }
+
+  function statusCell(item) {
+    const td = el('td');
+    const pill = item.busy ? el('span', 'pill pill--busy', 'Updating') : item.error ? el('span', 'pill pill--bad', 'Problem') : el('span', 'pill pill--ok', 'Up to date');
+    if (item.error) pill.title = item.error;
+    td.appendChild(pill);
+    return td;
+  }
+
+  function fileCell(file) {
+    const td = el('td', 'file');
+    const a = el('a', null, file);
+    a.href = '/feeds/' + encodeURIComponent(file);
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.title = 'Open the list';
+    td.appendChild(a);
+    return td;
+  }
+
+  function rowButton(text, title, cls, fn) {
+    const b = el('button', 'rowbtn' + (cls ? ' ' + cls : ''), text);
+    b.type = 'button';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  async function copyUrl(file) {
+    const url = feedUrl(file);
+    try { await navigator.clipboard.writeText(url); snack('Copied ' + url); } catch (e) { snack(url); }
+  }
+
+  function renderSources() {
+    const d = src.data;
+    if (!d) return;
+    const can = !!me.can.view;
+    const agg = $('aggBody');
+    agg.textContent = '';
+    d.imports.forEach((i) => {
+      const tr = document.createElement('tr');
+      const url = el('td', 'url', i.url);
+      url.title = i.url + (i.label ? '\n' + i.label : '');
+      const acts = el('td', 'acts');
+      acts.append(rowButton('⧉', 'Copy the address the firewall fetches', '', () => copyUrl(i.file)),
+        rowButton('↻', 'Fetch now', '', () => changeSources({ action: 'import-refresh', name: i.name }, 'aggError')),
+        rowButton('✕', 'Stop importing and delete the file', 'rowbtn--del', () => {
+          if (confirm('Stop importing ' + i.file + '? The file is deleted and the firewall will get "not found" for it.')) changeSources({ action: 'import-remove', name: i.name }, 'aggError');
+        }));
+      tr.append(fileCell(i.file), url, el('td', null, fmtEvery(i.interval)), el('td', 'n', String(i.count)), leftOutCell(i.skipped),
+        el('td', null, i.last_ok ? fmtDate(i.last_ok) : 'never'), statusCell(i), acts);
+      agg.appendChild(tr);
+      if (i.error) {
+        const why = document.createElement('tr');
+        const td = el('td', 'why', i.error);
+        td.colSpan = 8;
+        why.appendChild(td);
+        agg.appendChild(why);
+      }
+    });
+    $('aggEmpty').hidden = d.imports.length > 0;
+    $('aggMeta').textContent = d.imports.length + (d.imports.length === 1 ? ' feed' : ' feeds');
+    $('aggNote').textContent = 'The firewall fetches these at ' + feedUrl('<name>.txt') + '. If a fetch fails, the last good copy stays in place. Times are UTC.';
+    $('aggAdd').disabled = !can;
+
+    const asn = $('asnBody');
+    asn.textContent = '';
+    d.asns.forEach((a) => {
+      const tr = document.createElement('tr');
+      const note = el('td', 'note', a.label || '');
+      note.title = a.label || '';
+      const acts = el('td', 'acts');
+      acts.append(rowButton('⧉', 'Copy the address the firewall fetches', '', () => copyUrl(a.file)),
+        rowButton('✕', 'Stop following and delete the file', 'rowbtn--del', () => {
+          if (confirm('Stop following AS' + a.asn + '? ' + a.file + ' is deleted and the firewall will get "not found" for it.')) changeSources({ action: 'asn-remove', asn: a.asn }, 'asnError');
+        }));
+      tr.append(fileCell(a.file), el('td', 'n', 'AS' + a.asn), note, el('td', null, (a.registry || '').toUpperCase()), el('td', 'n', String(a.count)),
+        leftOutCell(a.skipped), el('td', null, a.last_ok ? fmtDate(a.last_ok) : 'never'), statusCell(a), acts);
+      asn.appendChild(tr);
+      if (a.error) {
+        const why = document.createElement('tr');
+        const td = el('td', 'why', a.error);
+        td.colSpan = 9;
+        why.appendChild(td);
+        asn.appendChild(why);
+      }
+    });
+    $('asnEmpty').hidden = d.asns.length > 0;
+    $('asnMeta').textContent = d.asns.length + (d.asns.length === 1 ? ' AS number' : ' AS numbers');
+    if (document.activeElement !== $('asnTime')) $('asnTime').value = d.asn_time;
+    $('asnNote').textContent = 'Rebuilt every day at ' + d.asn_time + " by this machine's clock" +
+      (d.asn_last_run ? '; last run ' + fmtWhen(d.asn_last_run) : '') + '; next run ' + fmtWhen(d.asn_next_run) +
+      '. The firewall fetches these at ' + feedUrl('as<number>.txt') + '.';
+    $('asnRebuild').disabled = !d.asns.length;
+  }
+
+  async function loadSources() {
+    const res = await api('/api/sources');
+    if (!res.ok) { snack(res.data.message || 'Could not load the feed list.'); return; }
+    src.data = res.data;
+    renderSources();
+  }
+
+  async function changeSources(payload, errorId) {
+    $(errorId).hidden = true;
+    const res = await api('/api/sources', payload);
+    if (!res.ok) { $(errorId).textContent = res.data.message || 'Could not save.'; $(errorId).hidden = false; return false; }
+    src.data = res.data;
+    renderSources();
+    return true;
+  }
+
+  function openSources(dialogId) {
+    $('aggError').hidden = true;
+    $('asnError').hidden = true;
+    $(dialogId).showModal();
+    loadSources();
+    clearInterval(src.poll);
+    src.poll = setInterval(loadSources, 4000);   // fetching happens on the server; keep the status current
+  }
+
+  function closeSources() {
+    clearInterval(src.poll);
+    src.poll = null;
+  }
+
+  async function addImport() {
+    const ok = await changeSources({ action: 'import-add', name: $('aggName').value.trim().toLowerCase(), url: $('aggUrl').value.trim(),
+      interval: Number($('aggInterval').value), screen: $('aggScreen').checked }, 'aggError');
+    if (ok) { $('aggName').value = ''; $('aggUrl').value = ''; snack('Importing. The first fetch starts now.'); }
+  }
+
+  async function addAsn() {
+    const ok = await changeSources({ action: 'asn-add', asn: $('asnNumber').value.trim(), label: $('asnLabel').value.trim(),
+      screen: $('asnScreen').checked }, 'asnError');
+    if (ok) { $('asnNumber').value = ''; $('asnLabel').value = ''; snack('Following. The feed is built in the background; the first time takes a minute or two.'); }
+  }
+
   /* ---------- Boot ---------- */
   async function init() {
     const status = $('policyStatus');
@@ -769,6 +929,24 @@
     $('ssoClose').addEventListener('click', () => $('ssoDialog').close());
     $('ssoSave').addEventListener('click', saveSso);
     $('ssoBase').addEventListener('input', showSpAddresses);
+
+    $('aggBtn').addEventListener('click', () => openSources('aggDialog'));
+    $('asnBtn').addEventListener('click', () => openSources('asnDialog'));
+    ['aggDialog', 'asnDialog'].forEach((id) => $(id).addEventListener('close', closeSources));
+    $('aggClose').addEventListener('click', () => $('aggDialog').close());
+    $('asnClose').addEventListener('click', () => $('asnDialog').close());
+    $('aggRefresh').addEventListener('click', loadSources);
+    $('asnRefresh').addEventListener('click', loadSources);
+    $('aggAdd').addEventListener('click', addImport);
+    $('asnAdd').addEventListener('click', addAsn);
+    $('aggUrl').addEventListener('keydown', (e) => { if (e.key === 'Enter') addImport(); });
+    $('asnNumber').addEventListener('keydown', (e) => { if (e.key === 'Enter') addAsn(); });
+    $('asnRebuild').addEventListener('click', async () => {
+      if (await changeSources({ action: 'asn-refresh' }, 'asnError')) snack('Downloading the registry files and rebuilding every ASN feed.');
+    });
+    $('asnTimeSave').addEventListener('click', async () => {
+      if (await changeSources({ action: 'asn-time', time: $('asnTime').value }, 'asnError')) snack('ASN feeds are rebuilt daily at ' + $('asnTime').value + '.');
+    });
 
     $('viewerBtn').addEventListener('click', openViewer);
     $('viewerClose').addEventListener('click', () => $('viewerDialog').close());

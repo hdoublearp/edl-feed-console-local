@@ -155,6 +155,12 @@ class FileStore:
             tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, p)
 
+    def delete(self, folder, name):
+        p = self._path(folder, name)
+        with self._lock:
+            if p.is_file():
+                p.unlink()
+
     def list(self, folder, prefix):
         base = self.root / folder
         if not base.exists():

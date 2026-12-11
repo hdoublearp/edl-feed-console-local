@@ -25,7 +25,7 @@ import os
 import secrets
 import urllib.parse
 
-from . import auth, core, saml
+from . import auth, core, saml, sources
 
 log = logging.getLogger("edl")
 
@@ -148,6 +148,57 @@ def submit(store, policy, principal, body):
     return {"ok": True, "id": rid, "summary": summary}
 
 
+SOURCE_ACTIONS = {
+    "import-add": lambda store, policy, data, user: sources.add_import(store, set(policy_feed_files(policy)), data, user),
+    "import-remove": lambda store, policy, data, user: sources.remove_import(store, data),
+    "import-refresh": lambda store, policy, data, user: sources.refresh_import_now(store, data),
+    "asn-add": lambda store, policy, data, user: sources.add_asn(store, data, user),
+    "asn-remove": lambda store, policy, data, user: sources.remove_asn(store, data),
+    "asn-refresh": lambda store, policy, data, user: sources.refresh_asns_now(store, data),
+    "asn-time": lambda store, policy, data, user: sources.set_asn_time(store, data),
+}
+
+
+def policy_feed_files(policy):
+    out = {}
+    for feed in policy.data["feeds"]:
+        for t in [t["id"] for t in feed.get("targets", [])] or [None]:
+            folder, name = core.feed_location(feed["id"], t)
+            out[name] = (folder, name)
+    return out
+
+
+def change_sources(store, policy, principal, data):
+    """Add, remove or refresh an imported feed or an ASN feed. Every change is audited;
+    the fetching itself happens on the timer, not here."""
+    now = dt.datetime.now(dt.timezone.utc)
+    rid = new_request_id(now)
+    action = data.get("action") if isinstance(data.get("action"), str) else "?"
+    fn = SOURCE_ACTIONS.get(action)
+    if not fn:
+        raise HttpError(422, "rejected", "Unknown action.")
+    shown = {k: v for k, v in data.items() if k in ("action", "name", "url", "interval", "asn", "label", "screen", "time")}
+    try:
+        summary = fn(store, policy, data, principal.user)
+    except sources.SourceError as e:
+        audit(store, rid, now, principal, action, None, "rejected", str(e), request=shown)
+        raise HttpError(422, "rejected", str(e))
+    except Exception as e:
+        log.exception("Request %s failed", rid)
+        audit(store, rid, now, principal, action, None, "failed", storage_hint(e), request=shown)
+        raise HttpError(502, "failed", "The change may not have been saved: " + storage_hint(e))
+    if not action.endswith("-refresh"):
+        audit(store, rid, now, principal, action, None, "applied", summary=summary, request=shown)
+    sources.wake.set()
+    return {"ok": True, "id": rid, "summary": summary, **sources_view(store)}
+
+
+def sources_view(store):
+    port = os.environ.get("EDL_FEEDS_PORT")
+    return {**sources.listing(store),
+            "feeds": {"port": int(port), "scheme": os.environ.get("EDL_FEEDS_SCHEME", "http")} if port else None}
+
+
 def storage_hint(e):
     return f"{type(e).__name__}: {str(e)[:200]}"
 
@@ -217,12 +268,8 @@ def same_origin(headers):
 
 def feed_files(policy):
     """{file name: (folder, file name)} of every feed file, for read-only download."""
-    out = {}
-    for feed in policy.data["feeds"]:
-        targets = [t["id"] for t in feed.get("targets", [])] or [None]
-        for t in targets:
-            folder, name = core.feed_location(feed["id"], t)
-            out[name] = (folder, name)
+    out = sources.files(core.get_store())   # imported and ASN feeds; the console's own feeds win a name clash
+    out.update(policy_feed_files(policy))
     return out
 
 
@@ -392,6 +439,12 @@ def handle(method, path, headers, body=b"", client="127.0.0.1"):
             except Exception as e:
                 log.exception("Read failed")
                 raise HttpError(502, "failed", "Could not read the data directory: " + storage_hint(e))
+        if method == "GET" and path == "/api/sources":
+            return respond(200, sources_view(core.get_store()))
+        if method == "POST" and path == "/api/sources":
+            if not same_origin(headers):
+                raise HttpError(403, "denied", "Requests must be sent by the console page.")
+            return respond(200, change_sources(core.get_store(), policy, principal, json_body(body)))
         if method == "POST" and path == "/api/requests":
             if not same_origin(headers):
                 raise HttpError(403, "denied", "Requests must be sent by the console page.")
