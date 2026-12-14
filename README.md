@@ -16,6 +16,49 @@ Then open http://localhost:8766. The first time, the console asks how people sho
 
 The feed port listens on every network interface, so your operating system's firewall may ask whether to allow incoming connections the first time.
 
+### With Docker Compose
+
+Instead of running Python directly, the console can run as a container. You need Docker with the Compose plugin.
+
+```bash
+docker compose up -d --build
+```
+
+Then open http://localhost:8766 on the same machine. The EDLs are served at `http://<this machine's address>:8767/`.
+
+| To | Run |
+|---|---|
+| Watch the server's output | `docker compose logs -f` |
+| Stop it, keeping the data | `docker compose down` |
+| Update after pulling a newer copy of this repository | `docker compose up -d --build` |
+| Reset sign-in | `docker compose run --rm edl-console --reset-auth` |
+| Copy the data out for a backup | `docker compose cp edl-console:/data ./data-backup` |
+
+What the Compose file sets up:
+
+- **The console port is published to this machine only** (`127.0.0.1`). Other machines cannot open the console. The feed port is published on every network interface so the firewall can fetch the lists.
+- **Data is kept in a Docker volume** named `edl-data`: feeds, ledger, audit log, saved policy and sign-in settings. `docker compose down` keeps it; `docker compose down -v` deletes it.
+- **The container runs as an unprivileged user** with a read-only file system apart from the data volume.
+
+Settings go in a file named `.env` next to `docker-compose.yml`. Copy `.env.example` to start. Every setting is optional.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `EDL_PORT` | `8766` | Port the console is opened on. |
+| `EDL_FEEDS_PORT` | `8767` | Port the EDLs are served on. |
+| `EDL_USER` | `operator` | Name requests are recorded under while sign-in is off. |
+| `EDL_CONSOLE_BIND` | `127.0.0.1` | Address the console port is published on. |
+| `EDL_FEEDS_BIND` | `0.0.0.0` | Address the feed port is published on. |
+| `EDL_INSTALL_SAML` | `false` | `true` includes the package SAML single sign-on needs. Rebuild after changing it. |
+
+Other [options](#options) can be added to the `command:` list in `docker-compose.yml`, for example `--allow-host=edl.example.com`.
+
+Three things differ from running Python directly:
+
+- **First-open setup is accepted from any browser that reaches the console.** Inside a container no browser looks local, so the image starts the server with `--allow-remote-setup`. This is safe while the console port is published to `127.0.0.1` only. Set up sign-in before changing `EDL_CONSOLE_BIND`.
+- **The Overview shows Docker's own address** for requests to the console and, on most setups, for feed fetches too, because Docker passes connections on from its own network.
+- **To reach the console from other machines**, set up sign-in first, then put a web server with HTTPS in front of it on the same machine and add its name with `--allow-host`. Changing `EDL_CONSOLE_BIND` alone would send passwords and sessions over the network unencrypted.
+
 ## Sign-in
 
 ### First open
@@ -80,7 +123,7 @@ Sign-in settings are in `data/auth/auth.json`, readable only by the account that
 |---|---|---|---|
 | Temporary IOC | `temporary.txt` | Chosen duration, 1 hour to 90 days | Created empty on first start. |
 | Permanent IOC | `permanent.txt` | Never | Created empty on first start. Needs a confirmation tick. |
-| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration | Each request must tick Inbound, Outbound or both. The organization's own ranges are allowed here and in no other feed. Both files are created empty on first start. |
+| Isolation | `isolationinbound.txt`, `isolationoutbound.txt` | Chosen duration, or permanent | Each request must tick Inbound, Outbound or both. The organization's own ranges are allowed here and in no other feed. Choosing **Permanent** as the duration keeps the entry until someone removes it, and asks for a confirmation tick. Both files are created empty on first start. |
 
 Each feed file is a plain list, one address or CIDR range per line, in the format a Palo Alto EDL of type IP List reads.
 
@@ -180,7 +223,7 @@ Every import, removal and change of time is recorded in the request log. Automat
 
 - **Overview:** the main page. See [Overview](#overview).
 - **Blocking:** the request form, live validation and the never-block policy.
-- **Add indicators:** in **Blocking**, choose the feed and block duration, enter the indicators and a reason, select **Review & submit**, then **Submit**. Accepted entries are appended to the end of the feed file.
+- **Add indicators:** in **Blocking**, choose the feed and block duration, enter the indicators and a reason, select **Review & submit**, then **Submit**. For Isolation, tick Inbound, Outbound or both; its duration list ends with **Permanent**, which needs the same confirmation tick as the Permanent IOC feed. Accepted entries are appended to the end of the feed file.
 - **IOC viewer:** a table for each feed with indicator, reason, expiry, who added it, when, and the originating request. It can be filtered and downloaded as CSV. It is editable: change a reason, remove a row or add a row, then select **Save**. Added rows go through the same validation as the request form. Isolation entries are added from the request form, where the direction is chosen.
 - **Feed aggregator** and **BGP ASN:** feeds the console keeps up to date by itself. See [Feed aggregator and BGP ASN feeds](#feed-aggregator-and-bgp-asn-feeds).
 - **Purge stale:** removes entries that have already expired, immediately.
@@ -212,7 +255,7 @@ You can edit a feed file by hand. Lines added that way appear in the viewer mark
 
 ## Expiry
 
-Entries in Temporary IOC and Isolation are removed once their block duration has passed. The server checks every 60 seconds while it is running, and once at start, so entries that expired while it was stopped are removed as soon as it starts again. Permanent entries and lines added by hand are never removed by it.
+Entries in Temporary IOC and Isolation are removed once their block duration has passed. Isolation entries added as **Permanent** have no duration and stay until removed in the IOC viewer. The server checks every 60 seconds while it is running, and once at start, so entries that expired while it was stopped are removed as soon as it starts again. Permanent entries and lines added by hand are never removed by it.
 
 ## Options
 
@@ -231,6 +274,7 @@ python3 server.py --port 9000 --feeds-port 9001 --data ~/edl-data --user alice
 | `--feeds-cert`, `--feeds-key` | none | Certificate and private key (PEM) to serve the EDLs over HTTPS. |
 | `--host` | `127.0.0.1` | Address the console listens on. See the security notes before changing it. |
 | `--cert`, `--key` | none | Certificate and private key (PEM) to serve the console over HTTPS. |
+| `--allow-remote-setup` | off | Accept first-open setup from any address that can reach the console, not only this machine. For containers; the Docker image turns it on. |
 | `--allow-local-sources` | off | Let the feed aggregator fetch from this machine and link-local addresses. |
 | `--asn-registry` | The five registries | Address of a registry statistics file to build ASN feeds from, instead of the built-in ones. Repeatable. `URL\|MIRROR` tries the mirror when the first address fails. |
 | `--reset-auth` | | Remove the administrator and single sign-on settings, then exit. |
@@ -274,7 +318,7 @@ To limit the feed listener to one interface, pass that interface's address with 
 - **The feeds are readable by anyone who can reach the feed port.** There is no password on them. They hold only addresses, with no names or reasons. Limit who can reach the port with `--feeds-host` or your network's own controls if the lists themselves are sensitive.
 - **Without sign-in.** If you skipped sign-in, anyone who can reach the console's port can change the feeds, and every request is recorded under the one `--user` name. By default the console listens on `127.0.0.1` only, which other machines cannot reach. Do not pass `--host` without sign-in.
 - **With sign-in over the network.** Use `--cert` and `--key`. Without HTTPS, passwords and sessions cross the network unencrypted; the server warns about this at start.
-- **First-open setup** is only accepted from a browser on the machine itself. If you put a proxy in front of the console on the same machine, every visitor looks local to it: complete the setup before exposing the proxy.
+- **First-open setup** is only accepted from a browser on the machine itself. If you put a proxy in front of the console on the same machine, every visitor looks local to it: complete the setup before exposing the proxy. The same is true of the Docker image, which accepts setup from any address that reaches the console; its Compose file publishes the console port to the machine itself only.
 - **Other web sites.** The server answers only requests addressed to `localhost`, `127.0.0.1`, the `--host` address, an `--allow-host` name or the address saved in the single sign-on settings, and accepts changes only from the console page itself. A page on another site open in the same browser cannot read the feeds or submit to them.
 - **Who can change the rules.** In the console, only the local administrator can save the policy (or, without sign-in, anyone who can reach the console). Outside it, anyone who can edit the files in the data folder can bypass the console entirely. Protect them with ordinary file permissions.
 - **The Overview shows addresses.** Anyone who can use the console sees the addresses of recent requests and the names of signed-in people. Nothing of it is stored.
@@ -301,6 +345,7 @@ Which feeds exist is not editable in the console, because feed files and the led
 | `edl/saml.py` | SAML single sign-on (needs `signxml`). |
 | `requirements-saml.txt` | The optional package for SAML. |
 | `policy.json` | The policy the console starts with: feeds and the never-block list. |
+| `Dockerfile`, `docker-compose.yml`, `.env.example` | Running the console as a container. |
 | `web/` | The page. |
 | `tests/` | Validator vectors, an end-to-end test of the API against a temporary folder, sign-in tests including SAML against a test identity provider, tests of the aggregator and ASN feeds that fetch nothing from the network, and tests of the overview and the policy editor. |
 

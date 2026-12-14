@@ -1,0 +1,47 @@
+# EDL Feed Console, local edition.
+#
+#   docker compose up -d --build     start (builds the image the first time)
+#   docker compose logs -f           watch the server's output
+#   docker compose down              stop; the data volume is kept
+#
+# Then open http://localhost:8766 on this machine. The EDLs are served to the network at
+# http://<this machine's address>:8767/<file>.
+#
+# Settings go in a file named .env next to this one; see .env.example.
+
+services:
+  edl-console:
+    build:
+      context: .
+      args:
+        INSTALL_SAML: ${EDL_INSTALL_SAML:-false}
+    image: edl-feed-console-local
+    container_name: edl-feed-console
+    restart: unless-stopped
+    environment:
+      # The console checks the port in the address people open, so the port inside the
+      # container is the same as the one published.
+      EDL_PORT: ${EDL_PORT:-8766}
+    command:
+      - --port=${EDL_PORT:-8766}
+      - --feeds-port=8767
+      - --user=${EDL_USER:-operator}
+    ports:
+      # Console: this machine only. Change 127.0.0.1 only after setting up sign-in, and
+      # put HTTPS in front of it (see the README's security notes).
+      - "${EDL_CONSOLE_BIND:-127.0.0.1}:${EDL_PORT:-8766}:${EDL_PORT:-8766}"
+      # EDL feeds: read-only, reachable from the network so the firewall can fetch them.
+      - "${EDL_FEEDS_BIND:-0.0.0.0}:${EDL_FEEDS_PORT:-8767}:8767"
+    volumes:
+      - edl-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  # Feeds, ledger, audit log, saved policy, sign-in settings. Back this up.
+  edl-data:

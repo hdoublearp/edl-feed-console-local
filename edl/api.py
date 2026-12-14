@@ -231,7 +231,12 @@ def redirect(location, status=302, extra=None):
 
 
 def is_local(client):
-    """Is the browser on this machine? First-run setup is only offered there."""
+    """Is the browser on this machine? First-run setup is only offered there.
+    In a container every browser arrives through the container network and none looks
+    local, so --allow-remote-setup (EDL_REMOTE_SETUP=1) treats every client as local;
+    the port must then be published to the host machine alone."""
+    if os.environ.get("EDL_REMOTE_SETUP") == "1":
+        return True
     try:
         ip = ipaddress.ip_address(str(client).split("%", 1)[0])
     except ValueError:

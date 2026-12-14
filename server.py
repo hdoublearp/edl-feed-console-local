@@ -159,6 +159,10 @@ def main():
                     help="extra host name the console may be opened as, e.g. edl.example.internal (repeatable)")
     ap.add_argument("--prune-seconds", type=int, default=60,
                     help="how often expired entries are removed (default: 60)")
+    ap.add_argument("--allow-remote-setup", action="store_true",
+                    help="accept first-run sign-in setup from any address that can reach the console, not only "
+                         "this machine. For containers, where no browser looks local; publish the console port "
+                         "to the host machine alone when using it")
     ap.add_argument("--allow-local-sources", action="store_true",
                     help="let the feed aggregator fetch from this machine and link-local addresses (refused by default)")
     ap.add_argument("--asn-registry", action="append", default=[], metavar="URL",
@@ -184,6 +188,10 @@ def main():
     os.environ["EDL_ALLOWED_HOSTS"] = ",".join(sorted({f"{n}:{args.port}" for n in names}
                                                       | ({n for n in names} if args.port == 80 else set())))
 
+    if args.allow_remote_setup:
+        os.environ["EDL_REMOTE_SETUP"] = "1"
+    else:
+        os.environ.pop("EDL_REMOTE_SETUP", None)
     if args.allow_local_sources:
         os.environ["EDL_SOURCES_ALLOW_LOCAL"] = "1"
     if args.asn_registry:
